@@ -32,7 +32,12 @@ var (
 	ErrForbidden = errors.New("auth: token does not allow this")
 )
 
-var enc = base64.RawURLEncoding
+// Strict decoding refuses a base64 string whose unused trailing bits are not
+// zero. Without it, several different strings decode to the same signature,
+// so one signed token would have look-alikes that also verify. They would
+// grant nothing new, but a token should have exactly one valid spelling;
+// anything that later lists or blocks tokens by their text depends on it.
+var enc = base64.RawURLEncoding.Strict()
 
 // header is fixed. Verify accepts nothing else, which rules out the classic
 // JWT attacks of switching the algorithm to "none" or to a public-key one.
@@ -48,6 +53,15 @@ func Sign(secret []byte, c Claims) string {
 // Verify checks a token's signature and expiry and returns its claims.
 func Verify(secret []byte, token string, now time.Time) (Claims, error) {
 	var c Claims
+	// Go's base64 decoder skips line breaks, which would be another way for
+	// one token to have several spellings.
+	for i := 0; i < len(token); i++ {
+		ch := token[i]
+		ok := ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '-' || ch == '_' || ch == '.'
+		if !ok {
+			return c, ErrInvalid
+		}
+	}
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 || parts[0] != header {
 		return c, ErrInvalid

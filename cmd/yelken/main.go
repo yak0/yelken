@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"yelken/internal/auth"
+	"yelken/internal/httpx"
 	"yelken/internal/node"
 	"yelken/internal/registry"
 	"yelken/internal/router"
@@ -38,13 +39,14 @@ func main() {
 		relayAdv   = flag.String("relay-advertise", "", "relay address other nodes dial (default: derived from -relay)")
 		secret     = flag.String("secret", "", "cluster secret shared by all nodes")
 		authSecret = flag.String("auth-secret", "", "secret that signs publish and view tokens; empty lets anyone publish and watch")
-		adminToken = flag.String("admin-token", "", "token required by /admin endpoints")
+		adminToken = flag.String("admin-token", "", "token required by /admin, /stats and /metrics")
 		redisURL   = flag.String("redis", "", "redis:// URL of the shared registry; empty keeps it in memory (single process only)")
 		udpPort    = flag.Int("rtc-udp", 7882, "UDP port for all WebRTC media")
 		tcpAddr    = flag.String("rtc-tcp", "", "also accept WebRTC media over TCP on this address, e.g. :443, for viewers whose networks block UDP")
 		publicIPs  = flag.String("public-ip", "", "comma separated public IPs to advertise to clients")
 		loopback   = flag.Bool("loopback", false, "advertise 127.0.0.1 to clients, for local testing")
 		codec      = flag.String("video-codec", "vp8", "video codec for the whole cluster: vp8, h264, vp9, av1")
+		maxPubs    = flag.Int("max-publishers", 16, "most publishers allowed on one channel")
 		slots      = flag.Int("slots", 6, "most publishers a viewer receives at once")
 		maxViewers = flag.Int("max-viewers", 0, "viewer limit for this node, 0 for none")
 		keyframes  = flag.Duration("keyframe-interval", 2*time.Second, "periodic keyframes on the lowest simulcast layer, 0 to disable")
@@ -83,7 +85,8 @@ func main() {
 	if has["router"] {
 		rt := router.New(reg)
 		rt.Static = web.Files
-		srv := &http.Server{Addr: *routerAddr, Handler: rt.Handler()}
+		srv := httpx.Server(rt.Handler())
+		srv.Addr = *routerAddr
 		go func() {
 			slog.Info("router started", "http", *routerAddr)
 			if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -107,7 +110,7 @@ func main() {
 			ID: *id, Region: *region, Origin: has["origin"], Edge: has["edge"],
 			HTTPAddr: *httpAddr, PublicURL: *publicURL,
 			RelayAddr: *relayAddr, RelayAdvertise: *relayAdv, Secret: *secret,
-			AuthSecret: *authSecret, AdminToken: *adminToken,
+			AuthSecret: *authSecret, AdminToken: *adminToken, MaxPublishers: *maxPubs,
 			RTC:   rtc.Config{UDPPort: *udpPort, PublicIPs: ips, Loopback: *loopback, VideoCodec: *codec, DisableBWE: *noBWE, TCPAddr: *tcpAddr, NoBatchSends: *noBatch},
 			Slots: *slots, MaxViewers: *maxViewers, KeyframeInterval: *keyframes,
 			Registry: reg, Static: web.Files,
@@ -161,7 +164,8 @@ func runDemo(codec string) {
 	}
 	rt := router.New(reg)
 	rt.Static = web.Files
-	srv := &http.Server{Addr: "127.0.0.1:8080", Handler: rt.Handler()}
+	srv := httpx.Server(rt.Handler())
+	srv.Addr = "127.0.0.1:8080"
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			fatal("demo router", err)

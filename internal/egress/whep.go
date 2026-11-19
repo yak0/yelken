@@ -67,6 +67,19 @@ func (e *Egress) snapshot() []*Viewer {
 	return out
 }
 
+// Kick disconnects every viewer of a channel and returns how many there
+// were.
+func (e *Egress) Kick(channel string) int {
+	n := 0
+	for _, v := range e.snapshot() {
+		if v.ch.Name == channel {
+			v.Close()
+			n++
+		}
+	}
+	return n
+}
+
 // AskReconnect tells every viewer to reconnect through the router. It is how
 // a node empties itself before maintenance without dropping anyone abruptly.
 func (e *Egress) AskReconnect() {
@@ -114,6 +127,10 @@ func (e *Egress) HandlePost(w http.ResponseWriter, r *http.Request) {
 	if httpx.CORS(w, r) {
 		return
 	}
+	if !httpx.ValidName(r.PathValue("channel")) {
+		http.Error(w, "invalid channel name", http.StatusBadRequest)
+		return
+	}
 	if _, status, err := e.o.Guard.Check(r, r.PathValue("channel"), false); err != nil {
 		http.Error(w, err.Error(), status)
 		return
@@ -125,9 +142,9 @@ func (e *Egress) HandlePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	channel := r.PathValue("channel")
-	offer, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	offer, err := io.ReadAll(http.MaxBytesReader(w, r.Body, httpx.MaxSDP))
 	if err != nil || len(offer) == 0 {
-		http.Error(w, "missing SDP offer", http.StatusBadRequest)
+		http.Error(w, "missing or oversized SDP offer", http.StatusBadRequest)
 		return
 	}
 	audio, video := countMedia(string(offer))
@@ -468,7 +485,7 @@ func (v *Viewer) onMessage(data []byte) {
 		Slot int    `json:"slot"`
 		Max  int    `json:"max"`
 	}
-	if json.Unmarshal(data, &m) != nil || m.Type != "layer" {
+	if len(data) > 256 || json.Unmarshal(data, &m) != nil || m.Type != "layer" {
 		return
 	}
 	if d := v.downtrack(hub.Video, m.Slot); d != nil {

@@ -1,7 +1,10 @@
 // Package httpx has the few HTTP helpers shared by nodes and the router.
 package httpx
 
-import "net/http"
+import (
+	"net/http"
+	"time"
+)
 
 // CORS writes permissive cross-origin headers and answers preflight
 // requests. It returns true if the request was a preflight and is finished.
@@ -18,4 +21,38 @@ func CORS(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	return false
+}
+
+// ValidName reports whether a channel or publisher name is acceptable: 1 to
+// 64 characters from letters, digits, dot, dash and underscore. Names end up
+// in URLs, registry keys and logs, so nothing else is let through.
+func ValidName(s string) bool {
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-' || c == '_'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// MaxSDP is the largest offer a node will read.
+const MaxSDP = 256 << 10
+
+// Server returns an http.Server with the timeouts a public endpoint needs.
+// Without them a client that opens connections and sends nothing, or sends
+// one byte a minute, can hold them open forever.
+func Server(h http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
 }

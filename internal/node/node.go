@@ -41,7 +41,8 @@ type Config struct {
 	RelayAdvertise string // how other nodes reach RelayAddr; derived if empty
 	Secret         string // shared by every node in the cluster
 	AuthSecret     string // signs publish and view tokens; empty leaves the node open
-	AdminToken     string // required for /admin endpoints when set
+	AdminToken     string // required for /admin, /stats and /metrics when set
+	MaxPublishers  int    // publishers allowed on one channel
 
 	RTC rtc.Config
 
@@ -60,6 +61,9 @@ type Config struct {
 func (c *Config) defaults() {
 	if c.Slots == 0 {
 		c.Slots = 6
+	}
+	if c.MaxPublishers == 0 {
+		c.MaxPublishers = 16
 	}
 	if c.Workers == 0 {
 		c.Workers = runtime.GOMAXPROCS(0)
@@ -171,6 +175,8 @@ func Start(cfg Config) (*Node, error) {
 		},
 		Draining: n.draining.Load,
 		Guard:    auth.Guard{Secret: []byte(cfg.AuthSecret)},
+
+		MaxPublishers: cfg.MaxPublishers,
 	})
 	n.egress = egress.New(egress.Options{
 		Hub: n.hub, Engine: engine, PublicURL: cfg.PublicURL,
@@ -178,7 +184,7 @@ func Start(cfg Config) (*Node, error) {
 		Guard: auth.Guard{Secret: []byte(cfg.AuthSecret)},
 	})
 
-	n.http = &http.Server{Handler: n.routes()}
+	n.http = httpx.Server(n.routes())
 	go n.http.Serve(httpLn)
 
 	n.beat()
@@ -232,20 +238,39 @@ func (n *Node) routes() http.Handler {
 	mux.HandleFunc("/whep/{channel}", only(http.MethodPost, n.cfg.Edge, n.egress.HandlePost))
 	mux.HandleFunc("/whep/{channel}/{id}", only(http.MethodDelete, n.cfg.Edge, n.egress.HandleDelete))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
-	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, r *http.Request) {
-		httpx.CORS(w, r)
+	// Everything below tells or changes things about the whole node, so it
+	// is behind the admin token when one is set.
+	admin := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			httpx.CORS(w, r)
+			if t := n.cfg.AdminToken; t != "" && subtle.ConstantTimeCompare([]byte(auth.FromRequest(r)), []byte(t)) != 1 {
+				http.Error(w, "admin token required", http.StatusUnauthorized)
+				return
+			}
+			h(w, r)
+		}
+	}
+	mux.HandleFunc("GET /stats", admin(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(n.Stats())
-	})
-	mux.HandleFunc("GET /metrics", n.metrics)
-	mux.HandleFunc("POST /admin/drain", func(w http.ResponseWriter, r *http.Request) {
-		if t := n.cfg.AdminToken; t != "" && subtle.ConstantTimeCompare([]byte(auth.FromRequest(r)), []byte(t)) != 1 {
-			http.Error(w, "admin token required", http.StatusUnauthorized)
-			return
-		}
+	}))
+	mux.HandleFunc("GET /metrics", admin(n.metrics))
+	mux.HandleFunc("POST /admin/drain", admin(func(w http.ResponseWriter, _ *http.Request) {
 		go n.Drain(30 * time.Second)
 		w.WriteHeader(http.StatusAccepted)
-	})
+	}))
+	// Kick ends sessions on this node: a channel's viewers and publishers,
+	// or one publisher with ?publisher=. A token cannot be withdrawn once
+	// issued, so this is how someone is removed before theirs expires; issue
+	// short-lived tokens so that they cannot simply come back.
+	mux.HandleFunc("POST /admin/kick/{channel}", admin(func(w http.ResponseWriter, r *http.Request) {
+		channel, name := r.PathValue("channel"), r.URL.Query().Get("publisher")
+		kicked := n.ingest.Kick(channel, name)
+		if name == "" {
+			kicked += n.egress.Kick(channel)
+		}
+		fmt.Fprintf(w, "%d\n", kicked)
+	}))
 	if n.cfg.Static != nil {
 		mux.Handle("/", http.FileServerFS(n.cfg.Static))
 	}
@@ -544,6 +569,9 @@ func (n *Node) shutdown(clean bool) {
 
 // Pool is the node's fan-out worker pool.
 func (n *Node) Pool() *hub.Pool { return n.hub.Pool }
+
+// RTCPort is the UDP port serving WebRTC media.
+func (n *Node) RTCPort() int { return n.engine.Port }
 
 func (n *Node) ID() string           { return n.cfg.ID }
 func (n *Node) URL() string          { return n.cfg.PublicURL }

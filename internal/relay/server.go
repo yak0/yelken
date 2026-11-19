@@ -4,6 +4,8 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
+	"io"
+	"math"
 	"net"
 	"net/netip"
 	"sync"
@@ -17,6 +19,11 @@ import (
 const (
 	pingEvery   = 2 * time.Second
 	peerTimeout = 6 * time.Second
+	// maxUnprovenBytes is all a connection may send before it has proved
+	// it holds the cluster secret.
+	maxUnprovenBytes = 4 << 10
+	// maxDownstreams caps relay connections, proven or not.
+	maxDownstreams = 2048
 )
 
 // Server is the upstream half: it serves this node's channels to other
@@ -48,6 +55,11 @@ func (s *Server) Serve() {
 			return
 		}
 		s.mu.Lock()
+		if len(s.conns) >= maxDownstreams {
+			s.mu.Unlock()
+			conn.Close()
+			continue
+		}
 		s.conns[conn] = struct{}{}
 		s.mu.Unlock()
 		go func() {
@@ -111,7 +123,9 @@ func (s *Server) handle(conn net.Conn) {
 		return
 	}
 	conn.SetDeadline(time.Time{})
-	dec := json.NewDecoder(conn)
+	// Until the peer has proved itself it may send only a little.
+	gate := &io.LimitedReader{R: conn, N: maxUnprovenBytes}
+	dec := json.NewDecoder(gate)
 	d := &downstream{
 		s: s, conn: conn, worker: s.hub.Pool.Pick(),
 		wires: map[uint16]*hub.Track{}, ids: map[*hub.Track]uint16{},
@@ -134,6 +148,7 @@ func (s *Server) handle(conn net.Conn) {
 	if d.seal, err = newSealer(tc, false); err != nil {
 		return
 	}
+	gate.N = math.MaxInt64
 	d.session = hello.Session
 	if !s.mux.register(d.session, d) {
 		d.send(message{T: msgError, Error: "session in use"})

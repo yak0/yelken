@@ -1,0 +1,229 @@
+package e2e
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/tls"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"yelken/internal/node"
+	"yelken/internal/synth"
+)
+
+func do(t *testing.T, method, url, bearer string, body []byte) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest(method, url, bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	noFollow := &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	res, err := noFollow.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, url, err)
+	}
+	defer res.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+	return res.StatusCode, string(b)
+}
+
+// Requests no honest client would send must be refused cleanly, at the
+// router and at the node, and must leave the node working.
+func TestHostileRequests(t *testing.T) {
+	c := newCluster(t)
+	n := c.start("node-1", true, true, func(cfg *node.Config) {
+		cfg.AdminToken = "admin-secret"
+		cfg.MaxPublishers = 2
+	})
+
+	long := strings.Repeat("a", 65)
+	for _, base := range []string{n.URL(), c.router.URL} {
+		for name, path := range map[string]string{
+			"slash in name":     "/whep/a%2Fb",
+			"space in name":     "/whep/a%20b",
+			"newline in name":   "/whep/a%0Ab",
+			"name too long":     "/whep/" + long,
+			"publish, bad name": "/whip/a%3Ab",
+		} {
+			if status, _ := do(t, http.MethodPost, base+path, "", []byte("v=0")); status != http.StatusBadRequest {
+				t.Errorf("%s at %s: status %d, want 400", name, base, status)
+			}
+		}
+	}
+	for name, body := range map[string][]byte{
+		"empty body":        nil,
+		"not SDP":           []byte("hello"),
+		"binary noise":      randomBytes(2000),
+		"SDP with no media": []byte("v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"),
+		"oversized":         bytes.Repeat([]byte("a=x\r\n"), 100_000),
+	} {
+		for _, path := range []string{"/whep/ok", "/whip/ok"} {
+			if status, _ := do(t, http.MethodPost, n.URL()+path, "", body); status != http.StatusBadRequest {
+				t.Errorf("%s to %s: status %d, want 400", name, path, status)
+			}
+		}
+	}
+	if status, _ := do(t, http.MethodGet, n.URL()+"/whip/ok", "", nil); status != http.StatusMethodNotAllowed {
+		t.Errorf("GET on a WHIP endpoint: status %d, want 405", status)
+	}
+	if status, _ := do(t, http.MethodDelete, n.URL()+"/whep/ok/nosuchsession", "", nil); status != http.StatusNotFound {
+		t.Errorf("DELETE of an unknown session: status %d, want 404", status)
+	}
+
+	// Admin endpoints say nothing and do nothing without the admin token.
+	for _, ep := range []struct{ method, path string }{
+		{http.MethodGet, "/stats"}, {http.MethodGet, "/metrics"},
+		{http.MethodPost, "/admin/drain"}, {http.MethodPost, "/admin/kick/ok"},
+	} {
+		if status, body := do(t, ep.method, n.URL()+ep.path, "", nil); status != http.StatusUnauthorized || strings.Contains(body, "node-1") {
+			t.Errorf("%s %s without the admin token: status %d", ep.method, ep.path, status)
+		}
+		if status, _ := do(t, ep.method, n.URL()+ep.path, "wrong", nil); status != http.StatusUnauthorized {
+			t.Errorf("%s %s with a wrong token: status %d, want 401", ep.method, ep.path, status)
+		}
+	}
+	if status, body := do(t, http.MethodGet, n.URL()+"/stats", "admin-secret", nil); status != http.StatusOK || !strings.Contains(body, "node-1") {
+		t.Errorf("stats with the admin token: status %d", status)
+	}
+
+	// The publisher cap, and that all of the above left the node working.
+	c.publish("ok", "alice", 1)
+	c.publish("ok", "bob", 1)
+	if _, err := synth.StartPublisher(clientAPI(), c.whip("ok", "carol"), []int{0}); err == nil || !strings.Contains(err.Error(), "409") {
+		t.Errorf("a third publisher on a channel capped at two: %v, want status 409", err)
+	}
+	c.publish("ok", "alice", 1) // reconnecting under the same name is not a third
+	v := c.watch("ok", 2)
+	eventually(t, 5*time.Second, "video after the hostile requests", func() bool {
+		a, _, _ := v.video("alice").snapshot(0)
+		b, _, _ := v.video("bob").snapshot(0)
+		return a > 10 && b > 10
+	})
+
+	// Kick removes everyone from the channel.
+	if status, body := do(t, http.MethodPost, n.URL()+"/admin/kick/ok", "admin-secret", nil); status != http.StatusOK || strings.TrimSpace(body) != "3" {
+		t.Errorf("kick: status %d, body %q; want 200 and 3 sessions ended", status, body)
+	}
+	eventually(t, 3*time.Second, "the channel to be empty after the kick", func() bool {
+		return n.Viewers() == 0 && n.Publishers() == 0
+	})
+}
+
+func randomBytes(n int) []byte {
+	b := make([]byte, n)
+	rand.Read(b)
+	return b
+}
+
+// The relay port faces other machines. Anything that is not a node holding
+// the cluster secret must get nowhere, and junk thrown at the media ports
+// must not disturb streams in progress.
+func TestHostileRelay(t *testing.T) {
+	c := newCluster(t)
+	origin := c.start("origin-1", true, false)
+	edge := c.start("edge-1", false, true)
+	c.publish("live", "alice", 1)
+	v := c.watch("live", 1)
+	eventually(t, 5*time.Second, "video", func() bool {
+		n, _, _ := v.video("alice").snapshot(0)
+		return n > 10
+	})
+	info, ok, _ := c.reg.Node(t.Context(), "origin-1")
+	if !ok {
+		t.Fatal("origin not in the registry")
+	}
+	relay := info.RelayAddr
+
+	closedSoon := func(conn net.Conn, what string) {
+		t.Helper()
+		conn.SetReadDeadline(time.Now().Add(8 * time.Second))
+		buf := make([]byte, 4096)
+		for {
+			if _, err := conn.Read(buf); err != nil {
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					t.Errorf("%s: the node kept the connection open", what)
+				}
+				return
+			}
+		}
+	}
+
+	// Not TLS at all.
+	plain, err := net.Dial("tcp", relay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain.Write([]byte(`{"t":"hello","session":1}` + "\n" + `{"t":"subscribe","channel":"live"}` + "\n"))
+	closedSoon(plain, "plain TCP")
+	plain.Close()
+
+	dialTLS := func() *tls.Conn {
+		conn, err := tls.Dial("tcp", relay, &tls.Config{InsecureSkipVerify: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return conn
+	}
+	// TLS, but no proof of the secret: subscribing must not work.
+	noProof := dialTLS()
+	fmt.Fprintf(noProof, `{"t":"hello","session":7,"proof":"AAAA"}`+"\n"+`{"t":"subscribe","channel":"live"}`+"\n")
+	closedSoon(noProof, "TLS without proof")
+	noProof.Close()
+
+	// TLS, then a flood before proving anything.
+	flood := dialTLS()
+	flood.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	flood.Write(append([]byte(`{"t":"hello","node":"`), bytes.Repeat([]byte("x"), 1<<20)...))
+	closedSoon(flood, "oversized message before proof")
+	flood.Close()
+
+	// A connection that says nothing.
+	silent := dialTLS()
+	closedSoon(silent, "silent connection")
+	silent.Close()
+
+	if got := origin.Stats().Downstreams; got != 1 {
+		t.Errorf("origin has %d relay peers after the attempts, want only the edge", got)
+	}
+
+	// Junk datagrams at the relay ports and the WebRTC ports of both nodes,
+	// some shaped like relay datagrams.
+	before, _, _ := v.video("alice").snapshot(0)
+	junk, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer junk.Close()
+	edgeInfo, _, _ := c.reg.Node(t.Context(), "edge-1")
+	var targets []*net.UDPAddr
+	for _, a := range []string{relay, edgeInfo.RelayAddr} {
+		if u, err := net.ResolveUDPAddr("udp4", a); err == nil {
+			targets = append(targets, u)
+		}
+	}
+	for _, port := range []int{origin.RTCPort(), edge.RTCPort()} {
+		targets = append(targets, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+	}
+	for i := 0; i < 3000; i++ {
+		b := randomBytes(20 + i%1200)
+		if i%3 == 0 {
+			b[0] = byte(1 + i%3) // a valid relay datagram type
+		}
+		junk.WriteToUDP(b, targets[i%len(targets)])
+	}
+	eventually(t, 5*time.Second, "the stream to continue through the junk", func() bool {
+		n, _, _ := v.video("alice").snapshot(0)
+		return n > before+60
+	})
+	if _, missing, _ := v.video("alice").snapshot(5); missing != 0 {
+		t.Errorf("%d packets went missing while junk was arriving", missing)
+	}
+}

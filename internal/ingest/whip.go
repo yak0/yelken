@@ -43,6 +43,9 @@ type Options struct {
 	Release  func(channel string)
 	Draining func() bool
 	Guard    auth.Guard
+	// MaxPublishers caps the publishers on one channel. Each one is a
+	// stream every viewer of the channel may be sent.
+	MaxPublishers int
 }
 
 type Ingest struct {
@@ -62,6 +65,37 @@ func (in *Ingest) Count() int {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	return len(in.sessions)
+}
+
+// publishersOn counts a channel's publishers, not counting one that the
+// named publisher would replace by reconnecting.
+func (in *Ingest) publishersOn(channel, except string) int {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	n := 0
+	for _, p := range in.sessions {
+		if p.ch.Name == channel && p.name != except {
+			n++
+		}
+	}
+	return n
+}
+
+// Kick disconnects a channel's publishers: the named one, or all of them if
+// name is empty. It returns how many were disconnected.
+func (in *Ingest) Kick(channel, name string) int {
+	in.mu.Lock()
+	var hit []*Publisher
+	for _, p := range in.sessions {
+		if p.ch.Name == channel && (name == "" || p.name == name) {
+			hit = append(hit, p)
+		}
+	}
+	in.mu.Unlock()
+	for _, p := range hit {
+		p.Close()
+	}
+	return len(hit)
 }
 
 // CloseAll disconnects every publisher.
@@ -103,6 +137,10 @@ func (in *Ingest) HandlePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	channel := r.PathValue("channel")
+	if !httpx.ValidName(channel) {
+		http.Error(w, "invalid channel name", http.StatusBadRequest)
+		return
+	}
 	claims, status, err := in.o.Guard.Check(r, channel, true)
 	if err != nil {
 		http.Error(w, err.Error(), status)
@@ -124,9 +162,9 @@ func (in *Ingest) HandlePost(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	offer, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	offer, err := io.ReadAll(http.MaxBytesReader(w, r.Body, httpx.MaxSDP))
 	if err != nil || len(offer) == 0 {
-		http.Error(w, "missing SDP offer", http.StatusBadRequest)
+		http.Error(w, "missing or oversized SDP offer", http.StatusBadRequest)
 		return
 	}
 	// A name in the token is the publisher's identity and cannot be
@@ -137,6 +175,14 @@ func (in *Ingest) HandlePost(w http.ResponseWriter, r *http.Request) {
 	}
 	if name == "" {
 		name = "pub-" + randomID(4)
+	}
+	if !httpx.ValidName(name) {
+		http.Error(w, "invalid publisher name", http.StatusBadRequest)
+		return
+	}
+	if max := in.o.MaxPublishers; max > 0 && in.publishersOn(channel, name) >= max {
+		http.Error(w, "channel has the most publishers it allows", http.StatusConflict)
+		return
 	}
 
 	pc, err := in.o.Engine.Ingest.NewPeerConnection(webrtc.Configuration{})

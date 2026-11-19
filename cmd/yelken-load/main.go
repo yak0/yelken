@@ -63,9 +63,11 @@ func main() {
 		settle     = flag.Duration("settle", 8*time.Second, "wait after reaching a step before measuring")
 		hold       = flag.Duration("hold", 10*time.Second, "how long to measure each step")
 		token      = flag.String("token", "", "token allowing publish and view on the channel, if the node requires one")
+		admin      = flag.String("admin-token", "", "the node's -admin-token, if it has one, to read its /stats")
 		statsURL   = flag.String("stats", "", "URL of the node's /stats (default: <node>/stats)")
 	)
 	flag.Parse()
+	adminToken = *admin
 	rates := ints(*ratesFlag)
 	steps := ints(*stepsFlag)
 	if *statsURL == "" {
@@ -145,9 +147,18 @@ type nodeStats struct {
 	Goroutines int     `json:"goroutines"`
 }
 
+var adminToken string
+
 func fetchStats(url string) (nodeStats, error) {
 	var s nodeStats
-	res, err := http.Get(url)
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return s, err
+	}
+	if adminToken != "" {
+		req.Header.Set("Authorization", "Bearer "+adminToken)
+	}
+	res, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return s, err
 	}

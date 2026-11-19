@@ -77,6 +77,10 @@ func (rt *Router) handleWHEP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	channel := r.PathValue("channel")
+	if !httpx.ValidName(channel) {
+		http.Error(w, "invalid channel name", http.StatusBadRequest)
+		return
+	}
 	nodes, pending := rt.snapshot(r.Context())
 	n, ok := PickEdge(nodes, pending, channel, r.URL.Query().Get("region"))
 	if !ok {
@@ -95,6 +99,10 @@ func (rt *Router) handleWHIP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	channel := r.PathValue("channel")
+	if !httpx.ValidName(channel) {
+		http.Error(w, "invalid channel name", http.StatusBadRequest)
+		return
+	}
 	nodes, _ := rt.snapshot(r.Context())
 	owner, _, _ := rt.reg.ChannelOwner(r.Context(), channel)
 	n, ok := PickOrigin(nodes, owner, r.URL.Query().Get("region"))
