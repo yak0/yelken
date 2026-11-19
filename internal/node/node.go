@@ -117,6 +117,9 @@ func Start(cfg Config) (*Node, error) {
 	if cfg.ID == "" || cfg.Registry == nil {
 		return nil, fmt.Errorf("node: ID and Registry are required")
 	}
+	if cfg.RTC.Sockets == 0 {
+		cfg.RTC.Sockets = cfg.Workers // one socket per fan-out worker
+	}
 	engine, err := rtc.New(cfg.RTC)
 	if err != nil {
 		return nil, err
@@ -144,6 +147,7 @@ func Start(cfg Config) (*Node, error) {
 	n.ctx, n.cancel = context.WithCancel(context.Background())
 	n.hub = hub.New(hub.NewPool(cfg.Workers, 8192))
 	n.hub.OnDemand = n.onDemand
+	n.hub.Pool.AfterJob = engine.Flush
 	n.mux = relay.NewMux(relayUDP)
 	if n.relay, err = relay.NewServer(n.hub, n.mux, relayLn, cfg.Secret); err != nil {
 		return nil, err

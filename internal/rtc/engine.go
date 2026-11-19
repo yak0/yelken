@@ -6,6 +6,7 @@ package rtc
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"runtime"
 	"strings"
 	"sync"
@@ -27,7 +28,18 @@ type Config struct {
 	DisableBWE bool     // do not estimate viewers' bandwidth; send whatever they ask for
 	Sockets    int      // sockets sharing the media port; 0 means one per CPU
 	TCPAddr    string   // listen address for media over TCP, e.g. ":443"; empty disables it
+	// BatchSends hands packets to the kernel many at a time. It only helps
+	// on Linux, where it is on unless NoBatchSends is set.
+	NoBatchSends bool
 }
+
+// Flush pushes out the media waiting in a worker's send batch.
+func (e *Engine) Flush(worker int) { e.conn.Flush(worker) }
+
+// Route sends everything for a viewer's address through its worker's socket.
+func (e *Engine) Route(to netip.AddrPort, worker int) { e.conn.Route(to, worker) }
+
+func (e *Engine) Unroute(to netip.AddrPort) { e.conn.Unroute(to) }
 
 type Engine struct {
 	Ingest *webrtc.API
@@ -82,7 +94,7 @@ func New(cfg Config) (*Engine, error) {
 	if sockets == 0 {
 		sockets = runtime.GOMAXPROCS(0)
 	}
-	conn, err := listenMulti(cfg.BindIP, cfg.UDPPort, sockets)
+	conn, err := listenMulti(cfg.BindIP, cfg.UDPPort, sockets, runtime.GOOS == "linux" && !cfg.NoBatchSends)
 	if err != nil {
 		return nil, err
 	}

@@ -50,6 +50,7 @@ func main() {
 		keyframes  = flag.Duration("keyframe-interval", 2*time.Second, "periodic keyframes on the lowest simulcast layer, 0 to disable")
 		drainGrace = flag.Duration("drain-grace", 30*time.Second, "how long to wait for viewers to move on shutdown")
 		pprofAddr  = flag.String("pprof", "", "serve Go profiling data on this address, e.g. 127.0.0.1:6060")
+		noBatch    = flag.Bool("no-send-batch", false, "send each packet with its own system call instead of in batches (Linux)")
 		noBWE      = flag.Bool("no-bwe", false, "do not adapt video quality to each viewer's bandwidth")
 		demo       = flag.Bool("demo", false, "run an origin, two edges and a router in this one process on 127.0.0.1, for trying things out")
 	)
@@ -107,7 +108,7 @@ func main() {
 			HTTPAddr: *httpAddr, PublicURL: *publicURL,
 			RelayAddr: *relayAddr, RelayAdvertise: *relayAdv, Secret: *secret,
 			AuthSecret: *authSecret, AdminToken: *adminToken,
-			RTC:   rtc.Config{UDPPort: *udpPort, PublicIPs: ips, Loopback: *loopback, VideoCodec: *codec, DisableBWE: *noBWE, TCPAddr: *tcpAddr},
+			RTC:   rtc.Config{UDPPort: *udpPort, PublicIPs: ips, Loopback: *loopback, VideoCodec: *codec, DisableBWE: *noBWE, TCPAddr: *tcpAddr, NoBatchSends: *noBatch},
 			Slots: *slots, MaxViewers: *maxViewers, KeyframeInterval: *keyframes,
 			Registry: reg, Static: web.Files,
 		})

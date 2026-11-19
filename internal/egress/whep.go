@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -104,6 +105,7 @@ type Viewer struct {
 	dc          *webrtc.DataChannel
 	connected   bool
 	connectedAt int64
+	route       netip.AddrPort // the address pinned to this viewer's worker socket
 	closed      bool
 	lastState   string
 }
@@ -332,6 +334,12 @@ func (v *Viewer) onConnected() {
 	if !first {
 		return
 	}
+	if addr, ok := v.remoteAddr(); ok {
+		v.mu.Lock()
+		v.route = addr
+		v.mu.Unlock()
+		v.e.o.Engine.Route(addr, v.worker)
+	}
 	for _, s := range v.slots {
 		if s.audio != nil {
 			s.audio.Enable()
@@ -341,6 +349,26 @@ func (v *Viewer) onConnected() {
 		}
 	}
 	v.poke()
+}
+
+// remoteAddr is the address the viewer's media is being sent to.
+func (v *Viewer) remoteAddr() (netip.AddrPort, bool) {
+	for _, sender := range v.pc.GetSenders() {
+		dtls := sender.Transport()
+		if dtls == nil || dtls.ICETransport() == nil {
+			continue
+		}
+		pair, err := dtls.ICETransport().GetSelectedCandidatePair()
+		if err != nil || pair == nil || pair.Remote == nil || pair.Remote.Protocol != webrtc.ICEProtocolUDP {
+			continue
+		}
+		ip, err := netip.ParseAddr(pair.Remote.Address)
+		if err != nil {
+			continue
+		}
+		return netip.AddrPortFrom(ip.Unmap(), pair.Remote.Port), true
+	}
+	return netip.AddrPort{}, false
 }
 
 func (v *Viewer) run() {
@@ -457,7 +485,11 @@ func (v *Viewer) Close() {
 		return
 	}
 	v.closed = true
+	route := v.route
 	v.mu.Unlock()
+	if route.IsValid() {
+		v.e.o.Engine.Unroute(route)
+	}
 
 	close(v.stop)
 	v.ch.Unsubscribe(v)

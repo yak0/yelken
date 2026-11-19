@@ -20,6 +20,8 @@ import (
 // order.
 type multiConn struct {
 	socks  []*net.UDPConn
+	batch  []*batcher // one per socket when sends are batched, else nil
+	routes sync.Map   // netip.AddrPort -> socket index, for destinations pinned to a socket
 	in     chan inbound
 	closed chan struct{}
 	once   sync.Once
@@ -33,7 +35,7 @@ type inbound struct {
 
 var inboundPool = sync.Pool{New: func() any { b := make([]byte, 1500); return &b }}
 
-func listenMulti(ip string, port, count int) (*multiConn, error) {
+func listenMulti(ip string, port, count int, batched bool) (*multiConn, error) {
 	if count < 1 || !canSharePort {
 		count = 1
 	}
@@ -50,6 +52,9 @@ func listenMulti(ip string, port, count int) (*multiConn, error) {
 		sock.SetReadBuffer(8 << 20)
 		sock.SetWriteBuffer(8 << 20)
 		m.socks = append(m.socks, sock)
+		if batched {
+			m.batch = append(m.batch, newBatcher(sock))
+		}
 		port = sock.LocalAddr().(*net.UDPAddr).Port // the rest join whatever port the first got
 	}
 	// Which socket the kernel hands an incoming packet to differs by
@@ -89,7 +94,31 @@ func (m *multiConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
 }
 
 func (m *multiConn) WriteToAddrPort(b []byte, to netip.AddrPort) (int, error) {
-	return m.socks[int(to.Port())%len(m.socks)].WriteToUDPAddrPort(b, to)
+	i := int(to.Port()) % len(m.socks)
+	if pinned, ok := m.routes.Load(to); ok {
+		i = pinned.(int)
+	}
+	if m.batch != nil && m.batch[i].write(b, to) {
+		return len(b), nil
+	}
+	return m.socks[i].WriteToUDPAddrPort(b, to)
+}
+
+// Route pins a destination to the socket that belongs to a fan-out worker.
+// A viewer is served by one worker, so with this its packets all leave
+// through that worker's own socket: workers never wait on each other's
+// sockets, and a worker can flush its batch the moment it finishes a burst.
+func (m *multiConn) Route(to netip.AddrPort, worker int) {
+	m.routes.Store(to, worker%len(m.socks))
+}
+
+func (m *multiConn) Unroute(to netip.AddrPort) { m.routes.Delete(to) }
+
+// Flush sends what is waiting in one worker's batch.
+func (m *multiConn) Flush(worker int) {
+	if m.batch != nil {
+		m.batch[worker%len(m.batch)].flush()
+	}
 }
 
 func (m *multiConn) ReadFrom(b []byte) (int, net.Addr, error) {
@@ -111,6 +140,9 @@ func (m *multiConn) WriteTo(b []byte, to net.Addr) (int, error) {
 func (m *multiConn) Close() error {
 	m.once.Do(func() {
 		close(m.closed)
+		for _, b := range m.batch {
+			close(b.done)
+		}
 		for _, s := range m.socks {
 			s.Close()
 		}

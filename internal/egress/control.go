@@ -163,6 +163,12 @@ func (v *Viewer) adapt(now int64) {
 		// The last raise held. Trials can be frequent again.
 		c.probing, c.hold = false, holdBase
 	}
+	if v.e.o.Hub.Pool.Busy(v.worker) {
+		// The node is close to its limit. Nobody moves up until it has
+		// room: a trial now would be paid for by every viewer on this
+		// worker, in dropped packets.
+		return
+	}
 	if now-c.lastUp < int64(c.hold) || now-c.lastCongested < int64(c.hold) {
 		return
 	}
