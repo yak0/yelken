@@ -156,10 +156,15 @@ func (d *Downtrack) SetMax(max int) {
 	d.mu.Unlock()
 }
 
-// SetLimit sets the highest layer the bandwidth controller allows.
+// SetLimit sets the highest layer the bandwidth controller allows. A
+// negative limit pauses the stream: the viewer's link cannot carry even its
+// lowest layer alongside the others.
 func (d *Downtrack) SetLimit(limit int) {
 	d.mu.Lock()
-	d.limit = max(0, min(limit, media.MaxLayers-1))
+	d.limit = max(-1, min(limit, media.MaxLayers-1))
+	if d.limit < 0 && d.kind == hub.Video {
+		d.cur, d.target = -1, -1
+	}
 	d.mu.Unlock()
 }
 
@@ -177,7 +182,7 @@ func (d *Downtrack) State() (t *hub.Track, cur, max, limit int) {
 func (d *Downtrack) Tick(now int64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.src == nil || !d.enabled || d.max < 0 || d.kind != hub.Video {
+	if d.src == nil || !d.enabled || d.max < 0 || d.limit < 0 || d.kind != hub.Video {
 		return
 	}
 	if d.cur < 0 {
@@ -210,7 +215,7 @@ func (d *Downtrack) Tick(now int64) {
 func (d *Downtrack) WritePacket(t *hub.Track, p *media.Packet) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.src != t || !d.enabled || d.max < 0 {
+	if d.src != t || !d.enabled || d.max < 0 || (d.limit < 0 && d.kind == hub.Video) {
 		return
 	}
 	layer, seq, ssrc := int(p.Layer), p.Header.SequenceNumber, p.Header.SSRC

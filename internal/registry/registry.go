@@ -11,18 +11,19 @@ import (
 
 // NodeInfo is what a node advertises about itself on every heartbeat.
 type NodeInfo struct {
-	ID         string   `json:"id"`
-	Region     string   `json:"region,omitempty"`
-	Origin     bool     `json:"origin"`
-	Edge       bool     `json:"edge"`
-	HTTPURL    string   `json:"http_url"`   // where publishers and viewers reach it
-	RelayAddr  string   `json:"relay_addr"` // host:port other nodes pull from, TCP and UDP
-	Viewers    int      `json:"viewers"`
-	MaxViewers int      `json:"max_viewers,omitempty"`
-	Publishers int      `json:"publishers"`
-	Draining   bool     `json:"draining,omitempty"`
-	Overloaded bool     `json:"overloaded,omitempty"` // dropped media since its last heartbeat
-	Channels   []string `json:"channels,omitempty"`   // channels it currently carries
+	ID          string   `json:"id"`
+	Region      string   `json:"region,omitempty"`
+	Origin      bool     `json:"origin"`
+	Edge        bool     `json:"edge"`
+	HTTPURL     string   `json:"http_url"`   // where publishers and viewers reach it
+	RelayAddr   string   `json:"relay_addr"` // host:port other nodes pull from, TCP and UDP
+	Viewers     int      `json:"viewers"`
+	MaxViewers  int      `json:"max_viewers,omitempty"`
+	Publishers  int      `json:"publishers"`
+	Downstreams int      `json:"downstreams,omitempty"` // nodes pulling channels from it
+	Draining    bool     `json:"draining,omitempty"`
+	Overloaded  bool     `json:"overloaded,omitempty"` // dropped media since its last heartbeat
+	Channels    []string `json:"channels,omitempty"`   // channels it currently carries
 	// Hops gives, for each carried channel, how many relay links separate
 	// the node from the channel's origin.
 	Hops map[string]int `json:"hops,omitempty"`

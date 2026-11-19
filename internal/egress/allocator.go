@@ -13,7 +13,7 @@ type demand struct {
 // failing that the lowest active layer. It returns -1 for a stream that is
 // paused or has no active layer.
 func (d demand) effective(limit int) int {
-	if d.max < 0 {
+	if d.max < 0 || limit < 0 {
 		return -1
 	}
 	for l := min(limit, d.max, media.MaxLayers-1); l >= 0; l-- {
@@ -33,7 +33,7 @@ func (d demand) effective(limit int) int {
 // if there is none within the viewer's cap.
 func (d demand) next(limit int) int {
 	cur := d.effective(limit)
-	if cur < 0 {
+	if cur < 0 && d.max < 0 {
 		return -1
 	}
 	for l := cur + 1; l <= min(d.max, media.MaxLayers-1); l++ {
@@ -52,20 +52,45 @@ func (d demand) cost(limit int) int {
 }
 
 // allocate spends a bitrate budget across streams and returns a layer limit
-// for each. Every stream keeps at least its lowest layer even if that
-// exceeds the budget: a frozen tile is worse than a congested link. Starting
-// from the given limits (or from the lowest layers if start is nil), it then
-// raises streams one layer at a time, always the one currently on the lowest
-// layer, for as long as the next step fits.
+// for each, where -1 means the stream is paused.
+//
+// With no starting point it builds an allocation from nothing. Every stream
+// gets its lowest layer; if even that is more than the budget, streams are
+// paused from the last slot backwards until it fits, though the first is
+// always kept: sound with one picture beats sound with none. Then streams are
+// raised one layer at a time, always the one on the lowest layer, for as long
+// as the next step fits.
+//
+// With a starting point it keeps what is there, paused streams included, and
+// only raises.
 func allocate(budget int, ds []demand, start []int) []int {
 	limits := make([]int, len(ds))
 	spent := 0
 	for i, d := range ds {
-		if start != nil {
-			limits[i] = start[i]
+		switch {
+		case start == nil:
+			limits[i] = max(d.effective(0), 0)
+		case start[i] < 0:
+			limits[i] = -1
+		default:
+			limits[i] = max(d.effective(start[i]), 0)
 		}
-		limits[i] = max(d.effective(limits[i]), 0)
 		spent += d.cost(limits[i])
+	}
+	if start == nil {
+		first := -1
+		for i, d := range ds {
+			if d.cost(limits[i]) > 0 {
+				first = i
+				break
+			}
+		}
+		for i := len(ds) - 1; i > first && spent > budget; i-- {
+			spent -= ds[i].cost(limits[i])
+			if ds[i].cost(limits[i]) > 0 {
+				limits[i] = -1
+			}
+		}
 	}
 	for {
 		best, bestLayer, bestDelta := -1, media.MaxLayers, 0

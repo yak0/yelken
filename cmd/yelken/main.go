@@ -46,6 +46,9 @@ func main() {
 		publicIPs  = flag.String("public-ip", "", "comma separated public IPs to advertise to clients")
 		loopback   = flag.Bool("loopback", false, "advertise 127.0.0.1 to clients, for local testing")
 		codec      = flag.String("video-codec", "vp8", "video codec for the whole cluster: vp8, h264, vp9, av1")
+		tlsCert    = flag.String("tls-cert", "", "certificate file; with -tls-key, serve HTTPS")
+		tlsKey     = flag.String("tls-key", "", "private key file for -tls-cert")
+		fanout     = flag.Int("relay-fanout", 16, "most nodes that pull a channel directly from one node before edges start pulling from each other")
 		maxPubs    = flag.Int("max-publishers", 16, "most publishers allowed on one channel")
 		slots      = flag.Int("slots", 6, "most publishers a viewer receives at once")
 		maxViewers = flag.Int("max-viewers", 0, "viewer limit for this node, 0 for none")
@@ -89,7 +92,13 @@ func main() {
 		srv.Addr = *routerAddr
 		go func() {
 			slog.Info("router started", "http", *routerAddr)
-			if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			var err error
+			if *tlsCert != "" && *tlsKey != "" {
+				err = srv.ListenAndServeTLS(*tlsCert, *tlsKey)
+			} else {
+				err = srv.ListenAndServe()
+			}
+			if err != nil && err != http.ErrServerClosed {
 				fatal("router", err)
 			}
 		}()
@@ -111,6 +120,7 @@ func main() {
 			HTTPAddr: *httpAddr, PublicURL: *publicURL,
 			RelayAddr: *relayAddr, RelayAdvertise: *relayAdv, Secret: *secret,
 			AuthSecret: *authSecret, AdminToken: *adminToken, MaxPublishers: *maxPubs,
+			TLSCert: *tlsCert, TLSKey: *tlsKey, RelayFanout: *fanout,
 			RTC:   rtc.Config{UDPPort: *udpPort, PublicIPs: ips, Loopback: *loopback, VideoCodec: *codec, DisableBWE: *noBWE, TCPAddr: *tcpAddr, NoBatchSends: *noBatch},
 			Slots: *slots, MaxViewers: *maxViewers, KeyframeInterval: *keyframes,
 			Registry: reg, Static: web.Files,

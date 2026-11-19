@@ -43,6 +43,12 @@ type Config struct {
 	AuthSecret     string // signs publish and view tokens; empty leaves the node open
 	AdminToken     string // required for /admin, /stats and /metrics when set
 	MaxPublishers  int    // publishers allowed on one channel
+	TLSCert        string // certificate and key files; with both set the HTTP port serves HTTPS
+	TLSKey         string
+	// RelayFanout is the most nodes that should pull a channel directly
+	// from one node. Past that, new edges pull from an edge that already
+	// has the channel, so no node's relay work grows without bound.
+	RelayFanout int
 
 	RTC rtc.Config
 
@@ -64,6 +70,9 @@ func (c *Config) defaults() {
 	}
 	if c.MaxPublishers == 0 {
 		c.MaxPublishers = 16
+	}
+	if c.RelayFanout == 0 {
+		c.RelayFanout = 16
 	}
 	if c.Workers == 0 {
 		c.Workers = runtime.GOMAXPROCS(0)
@@ -140,8 +149,12 @@ func Start(cfg Config) (*Node, error) {
 		relayUDP.Close()
 		return nil, err
 	}
+	secure := cfg.TLSCert != "" && cfg.TLSKey != ""
 	if cfg.PublicURL == "" {
 		cfg.PublicURL = "http://" + httpLn.Addr().String()
+		if secure {
+			cfg.PublicURL = "https://" + httpLn.Addr().String()
+		}
 	}
 	if cfg.RelayAdvertise == "" {
 		cfg.RelayAdvertise = relayLn.Addr().String()
@@ -185,7 +198,15 @@ func Start(cfg Config) (*Node, error) {
 	})
 
 	n.http = httpx.Server(n.routes())
-	go n.http.Serve(httpLn)
+	if secure {
+		go func() {
+			if err := n.http.ServeTLS(httpLn, cfg.TLSCert, cfg.TLSKey); err != nil && err != http.ErrServerClosed {
+				slog.Error("HTTPS server stopped", "err", err)
+			}
+		}()
+	} else {
+		go n.http.Serve(httpLn)
+	}
 
 	n.beat()
 	n.wg.Add(1)
@@ -298,7 +319,7 @@ func (n *Node) info() registry.NodeInfo {
 		ID: n.cfg.ID, Region: n.cfg.Region, Origin: n.cfg.Origin, Edge: n.cfg.Edge,
 		HTTPURL: n.cfg.PublicURL, RelayAddr: n.cfg.RelayAdvertise,
 		Viewers: n.egress.Count(), MaxViewers: n.cfg.MaxViewers, Publishers: n.ingest.Count(),
-		Draining: n.draining.Load(),
+		Draining: n.draining.Load(), Downstreams: n.relay.Downstreams(),
 	}
 	// Dropping media means this node has more viewers than it can serve.
 	// Saying so makes the router send new ones elsewhere.
@@ -447,12 +468,16 @@ func (n *Node) pull(ctx context.Context, c *hub.Channel) {
 	}
 }
 
-// nearbyRelay looks for a node in this node's region that already carries
-// the channel, to pull from instead of an origin in another region. One
-// node per region then holds the long-distance link and the rest feed off
-// it, so the origin's work does not grow with the number of edges.
+// nearbyRelay looks for an edge to pull the channel from instead of the
+// origin. There are two reasons to want one. The origin may be in another
+// region, in which case one node per region should hold the long-distance
+// link and the rest feed off it. Or the origin may already be feeding as many
+// nodes as it should, in which case the tree grows a second level. Either
+// way the origin's work stops growing with the number of edges.
 func (n *Node) nearbyRelay(ctx context.Context, channel string, origin registry.NodeInfo) (registry.NodeInfo, bool) {
-	if n.cfg.Region == "" || origin.Region == n.cfg.Region {
+	distant := n.cfg.Region != "" && origin.Region != n.cfg.Region
+	full := origin.Downstreams >= n.cfg.RelayFanout
+	if !distant && !full {
 		return registry.NodeInfo{}, false
 	}
 	nodes, err := n.cfg.Registry.Nodes(ctx)
@@ -463,10 +488,11 @@ func (n *Node) nearbyRelay(ctx context.Context, channel string, origin registry.
 	bestHops, found := maxRelayHops, false
 	for _, m := range nodes {
 		hops, carries := m.Hops[channel]
-		if !carries || m.ID == n.cfg.ID || m.ID == origin.ID || m.Region != n.cfg.Region || m.Draining || m.Overloaded {
+		if !carries || m.ID == n.cfg.ID || m.ID == origin.ID || m.Region != n.cfg.Region ||
+			m.Draining || m.Overloaded || m.Downstreams >= n.cfg.RelayFanout {
 			continue
 		}
-		if hops < bestHops || (hops == bestHops && found && m.Viewers < best.Viewers) {
+		if hops < bestHops || (hops == bestHops && found && m.Downstreams < best.Downstreams) {
 			best, bestHops, found = m, hops, true
 		}
 	}

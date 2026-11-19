@@ -1,0 +1,162 @@
+package e2e
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"yelken/internal/node"
+)
+
+func writeCert(t *testing.T) (certFile, keyFile string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	certFile, keyFile = filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600)
+	os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600)
+	return certFile, keyFile
+}
+
+// A node given a certificate serves WHIP and WHEP over HTTPS, and the router
+// redirects to it there.
+func TestHTTPS(t *testing.T) {
+	cert, key := writeCert(t)
+	// The test certificate is self-signed, so the test's HTTP client must
+	// not insist on a trusted one.
+	http.DefaultClient.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	t.Cleanup(func() { http.DefaultClient.Transport = nil })
+
+	c := newCluster(t)
+	n := c.start("node-1", true, true, func(cfg *node.Config) { cfg.TLSCert, cfg.TLSKey = cert, key })
+	if !strings.HasPrefix(n.URL(), "https://") {
+		t.Fatalf("node URL is %s, want https", n.URL())
+	}
+	c.publish("tls", "alice", 1)
+	v := c.watch("tls", 1)
+	if !strings.HasPrefix(v.servedBy, "https://") {
+		t.Errorf("viewer was served at %s, want https", v.servedBy)
+	}
+	eventually(t, 5*time.Second, "video", func() bool {
+		count, _, _ := v.video("alice").snapshot(0)
+		return count > 10
+	})
+	if res, err := http.Get("http://" + strings.TrimPrefix(n.URL(), "https://") + "/healthz"); err == nil {
+		res.Body.Close()
+		if res.StatusCode == http.StatusOK {
+			t.Error("the HTTPS port also answered plain HTTP")
+		}
+	}
+}
+
+// With a fan-out of one, the origin feeds a single edge and the next edge
+// pulls from that one, even though all three are in the same place.
+func TestRelayFanout(t *testing.T) {
+	c := newCluster(t)
+	one := func(cfg *node.Config) { cfg.RelayFanout = 1 }
+	origin := c.start("origin-1", true, false, one)
+	e1 := c.start("edge-1", false, true, one)
+	e2 := c.start("edge-2", false, true, one)
+	c.publish("fan", "alice", 1)
+	watchOn := func(n *node.Node) *viewer {
+		v, err := startViewer(t, n.URL()+"/whep/fan", 1, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(v.Close)
+		return v
+	}
+	v1 := watchOn(e1)
+	eventually(t, 5*time.Second, "video on the first edge", func() bool {
+		count, _, _ := v1.video("alice").snapshot(0)
+		return count > 10
+	})
+	eventually(t, 3*time.Second, "the registry to show the origin feeding one node", func() bool {
+		o, _, _ := c.reg.Node(t.Context(), "origin-1")
+		e, _, _ := c.reg.Node(t.Context(), "edge-1")
+		return o.Downstreams == 1 && e.Hops["fan"] == 1
+	})
+	v2 := watchOn(e2)
+	eventually(t, 5*time.Second, "video on the second edge", func() bool {
+		count, _, _ := v2.video("alice").snapshot(0)
+		return count > 10
+	})
+	if o, e := origin.Stats().Downstreams, e1.Stats().Downstreams; o != 1 || e != 1 {
+		t.Errorf("origin feeds %d nodes and the first edge %d; want 1 and 1", o, e)
+	}
+}
+
+// Two publishers, and a link that can carry only one of their videos even at
+// the lowest layer. The second video is paused rather than both being
+// starved; both sounds keep playing; and the video comes back when the link
+// does.
+func TestPauseWhenNothingFits(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes half a minute")
+	}
+	c := newCluster(t)
+	c.start("node-1", true, true)
+	c.publishAt("tight", "alice", []int{200_000, 600_000})
+	eventually(t, 3*time.Second, "alice to be registered first", func() bool {
+		return len(c.nodes["node-1"].Stats().Channels) == 1
+	})
+	c.publishAt("tight", "bob", []int{200_000, 600_000})
+	link := newThrottle(t)
+	v := c.watchVia("tight", 2, link)
+
+	state := func(name string) slotState { s, _ := v.slot(name); return s }
+	eventually(t, 15*time.Second, "both videos", func() bool {
+		return state("alice").Layer >= 0 && state("bob").Layer >= 0
+	})
+	if state("alice").Slot != 0 {
+		t.Fatalf("alice is in slot %d; the test expects her in the first", state("alice").Slot)
+	}
+
+	link.rate.Store(300_000)
+	eventually(t, 20*time.Second, "bob's video to be paused and alice's kept", func() bool {
+		return state("bob").Limit < 0 && state("alice").Layer == 0
+	})
+	video := func(name string) int { n, _, _ := v.video(name).snapshot(0); return n }
+	audio := func(name string) int { n, _, _ := v.audio(name).snapshot(0); return n }
+	aliceV, bobV, bobA := video("alice"), video("bob"), audio("bob")
+	time.Sleep(2 * time.Second)
+	if got := video("alice") - aliceV; got < 30 {
+		t.Errorf("alice's video delivered %d packets in 2s while bob's was paused; it should be flowing", got)
+	}
+	if got := audio("bob") - bobA; got < 50 {
+		t.Errorf("bob's audio delivered %d packets in 2s; pausing his video must not touch his sound", got)
+	}
+	t.Logf("with the link at 300 kbit/s: alice's video +%d packets, bob's +%d, bob's audio +%d",
+		video("alice")-aliceV, video("bob")-bobV, audio("bob")-bobA)
+
+	link.rate.Store(0)
+	eventually(t, 40*time.Second, "bob's video to come back", func() bool {
+		return state("bob").Layer >= 0 && state("bob").Limit >= 0
+	})
+}
