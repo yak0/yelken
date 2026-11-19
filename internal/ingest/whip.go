@@ -224,6 +224,7 @@ func (in *Ingest) HandlePost(w http.ResponseWriter, r *http.Request) {
 		old.Close()
 	}
 	go p.run()
+	slog.Info("publisher joined", "channel", channel, "publisher", name)
 
 	w.Header().Set("Content-Type", "application/sdp")
 	w.Header().Set("Location", in.o.PublicURL+"/whip/"+channel+"/"+p.id)

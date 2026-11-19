@@ -44,12 +44,15 @@ const (
 )
 
 var (
-	current   atomic.Pointer[window]
-	connected atomic.Int64
-	failed    atomic.Int64
+	current     atomic.Pointer[window]
+	connected   atomic.Int64
+	failed      atomic.Int64
+	reconnected atomic.Int64 // viewers that lost their edge and came back
+	republished atomic.Int64 // publishers that lost their origin and came back
 
-	streamsMu sync.Mutex
-	streams   []*atomic.Int32 // layer last seen on each video stream, -1 before any
+	streamsMu  sync.Mutex
+	streams    []*atomic.Int32 // layer last seen on each video stream, -1 before any
+	lastPacket []*atomic.Int64 // when each video stream last delivered a packet
 )
 
 func main() {
@@ -64,6 +67,7 @@ func main() {
 		hold       = flag.Duration("hold", 10*time.Second, "how long to measure each step")
 		token      = flag.String("token", "", "token allowing publish and view on the channel, if the node requires one")
 		admin      = flag.String("admin-token", "", "the node's -admin-token, if it has one, to read its /stats")
+		timeline   = flag.Duration("timeline", 0, "after the last step, print what viewers receive once a second for this long")
 		statsURL   = flag.String("stats", "", "URL of the node's /stats (default: <node>/stats)")
 	)
 	flag.Parse()
@@ -78,10 +82,26 @@ func main() {
 
 	for i := 0; i < *publishers; i++ {
 		url := fmt.Sprintf("%s/whip/%s?publisher=pub%d&token=%s", *node, *channel, i, *token)
-		if _, err := synth.StartPublisher(api, url, rates); err != nil {
+		p, err := synth.StartPublisher(api, url, rates)
+		if err != nil {
 			fmt.Fprintln(os.Stderr, "publisher:", err)
 			os.Exit(1)
 		}
+		// Like a real client, a publisher that loses its origin goes back
+		// to the router and tries again until it is taken.
+		go func() {
+			for {
+				<-p.Done()
+				p.Close()
+				for {
+					time.Sleep(500 * time.Millisecond)
+					if p, err = synth.StartPublisher(api, url, rates); err == nil {
+						republished.Add(1)
+						break
+					}
+				}
+			}
+		}()
 	}
 	fmt.Printf("%d publisher(s), layers %v bit/s; a viewer on the top layers receives about %.1f Mbit/s\n\n",
 		*publishers, rates, float64(*publishers*(rates[len(rates)-1]+40_000))/1e6)
@@ -135,6 +155,35 @@ func main() {
 			fmt.Printf("         (%d viewers failed to connect so far)\n", f)
 		}
 	}
+
+	// The timeline is for watching a failure happen: kill a node while it
+	// runs and see how many viewers lose their picture and for how long.
+	if *timeline > 0 {
+		fmt.Println("\nsecond  receiving  Mbit/s  loss%  viewers-reconnected  publishers-reconnected")
+		start := time.Now()
+		for time.Since(start) < *timeline {
+			w := &window{}
+			current.Store(w)
+			time.Sleep(time.Second)
+			video, lost := w.video.Load(), max(w.lost.Load()-w.recovered.Load(), 0)
+			fmt.Printf("%-7.0f %-10d %-7.0f %-6.2f %-20d %d\n",
+				time.Since(start).Seconds(), receiving(), float64(w.bytes.Load())*8/1e6,
+				100*float64(lost)/float64(max(video+lost, 1)), reconnected.Load(), republished.Load())
+		}
+	}
+}
+
+// receiving counts video streams that delivered a packet in the last second.
+func receiving() int {
+	streamsMu.Lock()
+	defer streamsMu.Unlock()
+	now, n := time.Now().UnixNano(), 0
+	for _, at := range lastPacket {
+		if now-at.Load() < int64(time.Second) {
+			n++
+		}
+	}
+	return n
 }
 
 type nodeStats struct {
@@ -233,10 +282,27 @@ func startViewer(api *webrtc.API, url string, slots int) error {
 		pc.Close()
 		return err
 	}
-	var once sync.Once
+	var once, gone sync.Once
 	pc.OnConnectionStateChange(func(s webrtc.PeerConnectionState) {
-		if s == webrtc.PeerConnectionStateConnected {
+		switch s {
+		case webrtc.PeerConnectionStateConnected:
 			once.Do(func() { connected.Add(1) })
+		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateDisconnected:
+			// The edge is gone. Like the bundled player, go back to the
+			// router, which will pick another.
+			gone.Do(func() {
+				connected.Add(-1)
+				pc.Close()
+				go func() {
+					for {
+						time.Sleep(500 * time.Millisecond)
+						if startViewer(api, url, slots) == nil {
+							reconnected.Add(1)
+							return
+						}
+					}
+				}()
+			})
 		}
 	})
 	pc.OnTrack(func(remote *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
@@ -278,8 +344,10 @@ func readAudio(remote *webrtc.TrackRemote) {
 func readVideo(remote *webrtc.TrackRemote) {
 	layer := &atomic.Int32{}
 	layer.Store(-1)
+	seenAt := &atomic.Int64{}
 	streamsMu.Lock()
 	streams = append(streams, layer)
+	lastPacket = append(lastPacket, seenAt)
 	streamsMu.Unlock()
 
 	buf := make([]byte, 1500)
@@ -304,6 +372,7 @@ func readVideo(remote *webrtc.TrackRemote) {
 			w.stalls.Add(1)
 		}
 		lastAt = now
+		seenAt.Store(now)
 
 		seq := h.SequenceNumber
 		switch {

@@ -79,6 +79,16 @@ func (s *Server) Downstreams() int {
 	return len(s.conns)
 }
 
+// DropPeers disconnects every downstream node but keeps serving, which is
+// what a network fault between nodes looks like from here.
+func (s *Server) DropPeers() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for c := range s.conns {
+		c.Close()
+	}
+}
+
 // Close stops accepting and drops every downstream node.
 func (s *Server) Close() {
 	s.ln.Close()

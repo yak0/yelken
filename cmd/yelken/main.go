@@ -9,6 +9,7 @@ import (
 	_ "net/http/pprof"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -26,6 +27,10 @@ import (
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "token" {
 		tokenCommand(os.Args[2:])
+		return
+	}
+	if len(os.Args) > 1 && (os.Args[1] == "version" || os.Args[1] == "-version") {
+		fmt.Println(version())
 		return
 	}
 	var (
@@ -49,6 +54,7 @@ func main() {
 		tlsCert    = flag.String("tls-cert", "", "certificate file; with -tls-key, serve HTTPS")
 		tlsKey     = flag.String("tls-key", "", "private key file for -tls-cert")
 		fanout     = flag.Int("relay-fanout", 16, "most nodes that pull a channel directly from one node before edges start pulling from each other")
+		heartbeat  = flag.Duration("heartbeat", time.Second, "how often the node refreshes its registry entries; they expire after three missed beats, which is how long a dead node goes unnoticed")
 		maxPubs    = flag.Int("max-publishers", 16, "most publishers allowed on one channel")
 		slots      = flag.Int("slots", 6, "most publishers a viewer receives at once")
 		maxViewers = flag.Int("max-viewers", 0, "viewer limit for this node, 0 for none")
@@ -120,7 +126,7 @@ func main() {
 			HTTPAddr: *httpAddr, PublicURL: *publicURL,
 			RelayAddr: *relayAddr, RelayAdvertise: *relayAdv, Secret: *secret,
 			AuthSecret: *authSecret, AdminToken: *adminToken, MaxPublishers: *maxPubs,
-			TLSCert: *tlsCert, TLSKey: *tlsKey, RelayFanout: *fanout,
+			TLSCert: *tlsCert, TLSKey: *tlsKey, RelayFanout: *fanout, Heartbeat: *heartbeat,
 			RTC:   rtc.Config{UDPPort: *udpPort, PublicIPs: ips, Loopback: *loopback, VideoCodec: *codec, DisableBWE: *noBWE, TCPAddr: *tcpAddr, NoBatchSends: *noBatch},
 			Slots: *slots, MaxViewers: *maxViewers, KeyframeInterval: *keyframes,
 			Registry: reg, Static: web.Files,
@@ -209,4 +215,27 @@ func tokenCommand(args []string) {
 	fmt.Println(auth.Sign([]byte(*secret), auth.Claims{
 		Channel: *channel, Publish: *publish, View: *view, Name: *name, Expires: time.Now().Add(*ttl).Unix(),
 	}))
+}
+
+// version reports what the binary was built from, as recorded by the Go
+// toolchain.
+func version() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "yelken (unknown build)"
+	}
+	rev, when, dirty := "unknown", "", ""
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = s.Value[:min(len(s.Value), 12)]
+		case "vcs.time":
+			when = " " + s.Value
+		case "vcs.modified":
+			if s.Value == "true" {
+				dirty = " (modified)"
+			}
+		}
+	}
+	return fmt.Sprintf("yelken %s%s%s %s", rev, when, dirty, info.GoVersion)
 }

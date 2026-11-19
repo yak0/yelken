@@ -44,6 +44,15 @@ export class YelkenPlayer {
       if (pc !== this.pc) return;
       this.onStatus?.(pc.connectionState);
       if (pc.connectionState === 'failed') this.retry('connection failed');
+      // A browser takes a long time to call a connection failed. If it has
+      // been unreachable for three seconds the edge is most likely gone,
+      // and going back to the router is quicker than waiting to be sure.
+      clearTimeout(this.stalled);
+      if (pc.connectionState === 'disconnected') {
+        this.stalled = setTimeout(() => {
+          if (pc === this.pc && pc.connectionState === 'disconnected') this.retry('edge unreachable', 0);
+        }, 3000);
+      }
     };
 
     await pc.setLocalDescription(await pc.createOffer());
@@ -77,6 +86,7 @@ export class YelkenPlayer {
   cleanup() {
     if (this.resource) fetch(this.resource, { method: 'DELETE' }).catch(() => {});
     this.resource = null;
+    clearTimeout(this.stalled);
     this.pc?.close();
     this.pc = null;
   }

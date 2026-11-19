@@ -39,6 +39,8 @@ func APIOver(loopbackOnly bool, networks ...webrtc.NetworkType) *webrtc.API {
 	se.SetIncludeLoopbackCandidate(true)
 	se.SetNetworkTypes(networks)
 	se.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
+	// Notice a dead node about as fast as a browser does.
+	se.SetICETimeouts(3*time.Second, 8*time.Second, time.Second)
 	if loopbackOnly {
 		se.SetInterfaceFilter(func(name string) bool { return strings.HasPrefix(name, "lo") })
 	}
@@ -85,7 +87,9 @@ type Publisher struct {
 	pc       *webrtc.PeerConnection
 	resource string
 	stop     chan struct{}
+	done     chan struct{}
 	once     sync.Once
+	lost     sync.Once
 	wantKey  [3]atomic.Bool
 
 	PLIs [3]atomic.Int64 // keyframe requests received, per layer
@@ -121,8 +125,14 @@ func start(api *webrtc.API, url string, rates []int, svc bool) (*Publisher, erro
 	if err != nil {
 		return nil, err
 	}
-	p := &Publisher{pc: pc, stop: make(chan struct{})}
+	p := &Publisher{pc: pc, stop: make(chan struct{}), done: make(chan struct{})}
 	fail := func(err error) (*Publisher, error) { pc.Close(); return nil, err }
+	pc.OnConnectionStateChange(func(s webrtc.PeerConnectionState) {
+		switch s {
+		case webrtc.PeerConnectionStateDisconnected, webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
+			p.lost.Do(func() { close(p.done) })
+		}
+	})
 
 	vp8 := webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000}
 	if svc {
@@ -262,6 +272,10 @@ func start(api *webrtc.API, url string, rates []int, svc bool) (*Publisher, erro
 	}()
 	return p, nil
 }
+
+// Done is closed when the publisher's connection is lost or closed, which is
+// when a real client would reconnect.
+func (p *Publisher) Done() <-chan struct{} { return p.done }
 
 // Close ends the session.
 func (p *Publisher) Close() {

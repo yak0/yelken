@@ -22,7 +22,7 @@ const name = params.get('publisher') || 'pub-' + Math.random().toString(36).slic
 $('url').value = params.get('url') || `${location.origin}/whip/${params.get('channel') || 'demo'}?publisher=${name}`
   + (params.get('token') ? `&token=${params.get('token')}` : '');
 
-let pc, resource, media, stopped = true, timer;
+let pc, resource, media, stopped = true, timer, stalled;
 const status = (s) => ($('status').textContent = s);
 
 async function connect() {
@@ -50,6 +50,12 @@ async function connect() {
     if (me !== pc) return;
     status(pc.connectionState);
     if (pc.connectionState === 'failed') retry();
+    // Unreachable for three seconds: the origin is most likely gone. The
+    // router will send us to whichever origin takes the channel over.
+    clearTimeout(stalled);
+    if (pc.connectionState === 'disconnected') {
+      stalled = setTimeout(() => { if (me === pc && pc.connectionState === 'disconnected') retry(); }, 3000);
+    }
   };
   await pc.setLocalDescription(await pc.createOffer());
   // The router redirects to the origin that owns the channel.

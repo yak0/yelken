@@ -1,0 +1,50 @@
+# A whole cluster on one Docker network: Redis, a router, two origins and two
+# edges, each node its own process. It is for trying the cluster and for
+# scripts/cluster-test.sh. Containers are only reachable from inside the
+# network, so a browser on the host cannot watch through it; a real
+# deployment gives each node a public address (-public-ip, -public-url).
+x-node: &node
+  build: ..
+  restart: unless-stopped
+  depends_on: [redis]
+
+services:
+  redis:
+    image: redis:7-alpine
+
+  router:
+    <<: *node
+    command: ["-roles", "router", "-router-http", ":8080", "-redis", "redis://redis:6379"]
+    ports: ["8080:8080"]
+
+  origin-1:
+    <<: *node
+    command: ["-roles", "origin", "-id", "origin-1", "-region", "eu", "-http", ":8080", "-public-url", "http://origin-1:8080",
+              "-relay", ":7000", "-relay-advertise", "origin-1:7000", "-redis", "redis://redis:6379",
+              "-secret", "${CLUSTER_SECRET:-dev-cluster-secret}", "-auth-secret", "${AUTH_SECRET:-dev-auth-secret}",
+              "-admin-token", "${ADMIN_TOKEN:-dev-admin-token}"]
+    ports: ["8091:8080"]
+
+  origin-2:
+    <<: *node
+    command: ["-roles", "origin", "-id", "origin-2", "-region", "eu", "-http", ":8080", "-public-url", "http://origin-2:8080",
+              "-relay", ":7000", "-relay-advertise", "origin-2:7000", "-redis", "redis://redis:6379",
+              "-secret", "${CLUSTER_SECRET:-dev-cluster-secret}", "-auth-secret", "${AUTH_SECRET:-dev-auth-secret}",
+              "-admin-token", "${ADMIN_TOKEN:-dev-admin-token}"]
+    ports: ["8092:8080"]
+
+  edge-1:
+    <<: *node
+    command: ["-roles", "edge", "-id", "edge-1", "-region", "eu", "-http", ":8080", "-public-url", "http://edge-1:8080",
+              "-relay", ":7000", "-relay-advertise", "edge-1:7000", "-redis", "redis://redis:6379",
+              "-secret", "${CLUSTER_SECRET:-dev-cluster-secret}", "-auth-secret", "${AUTH_SECRET:-dev-auth-secret}",
+              "-admin-token", "${ADMIN_TOKEN:-dev-admin-token}"]
+    ports: ["8081:8080"]
+
+  edge-2:
+    <<: *node
+    command: ["-roles", "edge", "-id", "edge-2", "-region", "eu", "-http", ":8080", "-public-url", "http://edge-2:8080",
+              "-relay", ":7000", "-relay-advertise", "edge-2:7000", "-redis", "redis://redis:6379",
+              "-secret", "${CLUSTER_SECRET:-dev-cluster-secret}", "-auth-secret", "${AUTH_SECRET:-dev-auth-secret}",
+              "-admin-token", "${ADMIN_TOKEN:-dev-admin-token}"]
+    ports: ["8082:8080"]

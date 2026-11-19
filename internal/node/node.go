@@ -78,7 +78,7 @@ func (c *Config) defaults() {
 		c.Workers = runtime.GOMAXPROCS(0)
 	}
 	if c.Heartbeat == 0 {
-		c.Heartbeat = 2 * time.Second
+		c.Heartbeat = time.Second
 	}
 	if c.TTL == 0 {
 		c.TTL = 3 * c.Heartbeat
@@ -121,8 +121,9 @@ type Node struct {
 }
 
 type puller struct {
-	cancel context.CancelFunc
-	linger *time.Timer
+	cancel    context.CancelFunc
+	linger    *time.Timer
+	connected atomic.Bool // has an upstream right now
 }
 
 func Start(cfg Config) (*Node, error) {
@@ -170,6 +171,9 @@ func Start(cfg Config) (*Node, error) {
 		return nil, err
 	}
 	go n.relay.Serve()
+	if cfg.AuthSecret == "" {
+		slog.Warn("no auth secret: anyone who can reach this node can publish and watch")
+	}
 	if cfg.Secret == "" {
 		slog.Warn("no cluster secret: any machine that can reach the relay port can pull this node's streams")
 	}
@@ -389,9 +393,10 @@ func (n *Node) onDemand(c *hub.Channel, wanted bool) {
 			return
 		}
 		ctx, cancel := context.WithCancel(n.ctx)
-		n.pullers[c] = &puller{cancel: cancel}
+		p = &puller{cancel: cancel}
+		n.pullers[c] = p
 		n.wg.Add(1)
-		go n.pull(ctx, c)
+		go n.pull(ctx, c, p)
 		return
 	}
 	if p == nil {
@@ -414,7 +419,7 @@ const (
 	maxRelayHops = 2
 	// relayPatience is how long a node waits for a relaying upstream to
 	// have media before giving up on it.
-	relayPatience = 3 * time.Second
+	relayPatience = 1500 * time.Millisecond
 	// directFor is how long a node then pulls only from the origin.
 	directFor = 15 * time.Second
 )
@@ -423,7 +428,7 @@ const (
 // whenever the upstream connection breaks, the channel moves to another
 // origin, or a relaying upstream turns out to have nothing, it chooses again
 // and reconnects. Viewers stay connected to this node throughout.
-func (n *Node) pull(ctx context.Context, c *hub.Channel) {
+func (n *Node) pull(ctx context.Context, c *hub.Channel, self *puller) {
 	defer n.wg.Done()
 	reg := n.cfg.Registry
 	wait := time.Duration(0)
@@ -460,9 +465,11 @@ func (n *Node) pull(ctx context.Context, c *hub.Channel) {
 			continue
 		}
 		slog.Info("pulling channel", "node", n.cfg.ID, "channel", c.Name, "upstream", up.ID, "origin", owner)
+		self.connected.Store(true)
 		if !n.follow(ctx, c, client, owner, up.ID != owner) {
 			directUntil = time.Now().Add(directFor)
 		}
+		self.connected.Store(false)
 		client.Close()
 		wait = 0
 	}
@@ -596,6 +603,10 @@ func (n *Node) shutdown(clean bool) {
 // Pool is the node's fan-out worker pool.
 func (n *Node) Pool() *hub.Pool { return n.hub.Pool }
 
+// DropRelayPeers cuts every relay link into this node, as a network fault
+// would. The nodes on the other end are expected to find their way back.
+func (n *Node) DropRelayPeers() { n.relay.DropPeers() }
+
 // RTCPort is the UDP port serving WebRTC media.
 func (n *Node) RTCPort() int { return n.engine.Port }
 
@@ -651,7 +662,11 @@ func (n *Node) Stats() Stats {
 	s.SentPackets, s.SentBytes, s.Resent = n.egress.Sent.Packets.Load(), n.egress.Sent.Bytes.Load(), n.egress.Sent.Resent.Load()
 	s.Downstreams = n.relay.Downstreams()
 	n.mu.Lock()
-	s.Pulling = len(n.pullers)
+	for _, p := range n.pullers {
+		if p.connected.Load() {
+			s.Pulling++
+		}
+	}
 	n.mu.Unlock()
 	var ru syscall.Rusage
 	if syscall.Getrusage(syscall.RUSAGE_SELF, &ru) == nil {

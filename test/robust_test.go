@@ -273,3 +273,51 @@ func TestViewerLimit(t *testing.T) {
 		t.Errorf("the viewer went to %s, want the edge with room", v.servedBy)
 	}
 }
+
+// Two edges in one region both pull from a distant origin, and both links
+// are cut at the same instant. Each edge may then see the other still
+// advertised as carrying the channel and choose it, leaving two nodes pulling
+// from each other with no media between them. They must notice and go back
+// to the origin.
+func TestSimultaneousRelayLoss(t *testing.T) {
+	c := newCluster(t)
+	in := func(region string) func(*node.Config) { return func(cfg *node.Config) { cfg.Region = region } }
+	origin := c.start("origin-1", true, false, in("eu"))
+	e1 := c.start("edge-1", false, true, in("us"))
+	e2 := c.start("edge-2", false, true, in("us"))
+	c.publish("pair", "alice", 1)
+
+	// Both viewers at once, so that both edges go to the origin before
+	// either has advertised the channel.
+	vs := make([]*viewer, 2)
+	errs := make(chan error, 2)
+	for i, n := range []*node.Node{e1, e2} {
+		go func() {
+			v, err := startViewer(t, n.URL()+"/whep/pair", 1, nil)
+			vs[i] = v
+			errs <- err
+		}()
+	}
+	for range vs {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, v := range vs {
+		t.Cleanup(v.Close)
+	}
+	received := func(v *viewer) int { n, _, _ := v.video("alice").snapshot(0); return n }
+	eventually(t, 5*time.Second, "video on both edges", func() bool { return received(vs[0]) > 10 && received(vs[1]) > 10 })
+	if got := origin.Stats().Downstreams; got != 2 {
+		t.Skipf("the edges did not both reach the origin directly (it feeds %d); the case under test did not arise", got)
+	}
+
+	before := []int{received(vs[0]), received(vs[1])}
+	origin.DropRelayPeers()
+	cut := time.Now()
+	eventually(t, 15*time.Second, "both edges to be receiving again", func() bool {
+		return received(vs[0]) > before[0]+30 && received(vs[1]) > before[1]+30
+	})
+	t.Logf("both edges receiving again %v after both links were cut; origin now feeds %d, edges feed %d and %d",
+		time.Since(cut).Round(100*time.Millisecond), origin.Stats().Downstreams, e1.Stats().Downstreams, e2.Stats().Downstreams)
+}

@@ -28,6 +28,13 @@ other over real sockets.
 go test ./...
 ```
 
+A cluster of separate processes with Redis, on one Docker network:
+
+```bash
+docker compose -f deploy/docker-compose.yml up -d --build
+scripts/cluster-test.sh     # then kills an origin and an edge while 200 viewers watch
+```
+
 ## How it works
 
 ```
@@ -69,10 +76,14 @@ HMAC over a value TLS derives from that one session, which someone in the
 middle cannot reproduce. Media datagrams are sealed with AES-256-GCM under a
 key derived from the same session.
 
-**Relay trees.** An edge whose origin is in another region first looks for a
-node in its own region that already carries the channel and pulls from that
-instead. One node per region then holds the long-distance link and the rest
-feed off it. Trees are at most two links deep, a node only pulls from nodes
+**Relay trees.** An edge does not always pull from the origin. If the origin
+is in another region, it first looks for a node in its own region that
+already carries the channel, so that one node per region holds the
+long-distance link and the rest feed off it. And if the origin is already
+feeding as many nodes as it should (`-relay-fanout`, 16 by default), new edges
+pull from an edge instead, so no node's relay work grows without bound. Trees
+are at most two links deep, which with the default fan-out is 272 edges per
+channel; a node only pulls from nodes
 closer to the origin than itself, and an upstream that turns out to have no
 media is abandoned for the origin after three seconds; together these keep two
 nodes from pulling from each other.
@@ -111,13 +122,18 @@ simulcast layers are several times apart. So going down follows the estimate,
 and going up is a trial: raise one stream one layer, watch for four seconds,
 and wait twice as long before the next trial each time one fails (from one
 second up to thirty). With several publishers, layers rise evenly: the stream
-on the lowest layer is raised first. A viewer that sends no feedback is left
-unlimited. `-no-bwe` turns the estimator off.
+on the lowest layer is raised first. If the link cannot carry even the lowest
+layer of every video, videos are paused from the last slot backwards, never
+the first and never anyone's sound, and brought back by the same trials. A
+viewer that sends no feedback is left unlimited. `-no-bwe` turns the estimator
+off.
 
 **An overloaded node lowers quality instead of dropping packets.** When a
 fan-out worker falls behind, the viewers pinned to it step their streams down
 a layer, each on a coin flip so they do not all move at once, and climb back by
-the same trials once the worker has caught up.
+the same trials once the worker has caught up. Before it gets that far, a
+worker whose queue is merely lagging stops all upgrade trials for its viewers,
+since a trial at that moment would be paid for by all of them.
 
 **Retransmission memory is shared.** A viewer's stream remembers only which
 source packet each outgoing sequence number came from. NACKs are answered from
@@ -138,8 +154,11 @@ layer, which bounds how long a new viewer waits for a picture.
 
 **Fan-out is sharded.** Each viewer is pinned to one worker goroutine;
 encryption and sending are spread across cores. All viewers are served from
-one UDP port, but through several sockets bound to it, because a single
-socket serialises every send in the kernel. A worker that falls more than
+one UDP port, but through one socket per worker bound to it, because a single
+socket serialises every send in the kernel. A viewer's packets leave through
+its own worker's socket, so workers never wait on each other. On Linux a
+worker hands the kernel a whole burst at a time (`sendmmsg`) when it has
+finished sending one packet to all of its viewers. A worker that falls more than
 150 ms behind drops packets rather than deliver them late, and a node that is
 dropping tells the registry, so the router sends new viewers elsewhere.
 
@@ -157,6 +176,18 @@ or from the command line:
 yelken token -auth-secret $AUTH_SECRET -channel show -view -ttl 2h
 ```
 
+**Removing someone.** A token cannot be withdrawn once issued, so issue
+short-lived ones. To end sessions now, `POST /admin/kick/<channel>` on a node
+disconnects that channel's viewers and publishers there, or one publisher
+with `?publisher=<name>`.
+
+**What a node refuses.** Channel and publisher names outside
+`[A-Za-z0-9._-]{1,64}`; offers over 256 KB; more than `-max-publishers` (16)
+on a channel; requests that dawdle (header, read, write and idle timeouts);
+`/stats`, `/metrics` and `/admin` without the admin token when one is set; and
+on the relay port anything that has not proved it holds the cluster secret
+within 4 KB and six seconds.
+
 **Viewers behind UDP-blocking networks** reach a node over TCP when it is
 started with `-rtc-tcp :443`. ICE prefers UDP, so everyone else is unaffected.
 
@@ -168,13 +199,18 @@ overloaded workers, relay links, and process CPU, heap and goroutines.
 
 | Failure | What happens |
 |---|---|
-| An edge dies | Its registry entry expires. Its viewers reconnect through the router and land elsewhere. |
-| An origin dies | Its channel claim expires. Publishers reconnect through the router to another origin, which claims the channel. Edges see the new owner and pull from it. Viewers stay connected to their edge and their stream continues with no gap in sequence numbers. |
+| An edge dies | Its registry entry expires. Its viewers reconnect through the router and land elsewhere. Measured: viewers on other edges unaffected; the dead edge's viewers receiving again in 4 to 5 seconds. |
+| An origin dies | Its channel claim expires. Publishers reconnect through the router to another origin, which claims the channel. Edges see the new owner and pull from it. Viewers stay connected to their edge and their stream continues with no gap in sequence numbers. Measured: about 4 seconds without picture, no viewer reconnecting. |
 | The relay loses packets | The edge NACKs them and the origin resends from history. |
 | The registry is unreachable | Existing sessions and relay links keep running. The router keeps routing on its last snapshot. Origins keep accepting publishers. |
 | A relaying edge dies | Edges that pulled from it reconnect to the origin. Their viewers stay connected. |
 | A node has more viewers than it can serve | Its viewers are moved to lower layers and the router stops sending it new ones. |
 | An edge is drained (SIGTERM or `POST /admin/drain`) | The router stops sending it viewers, connected viewers are told to reconnect, and it exits when they have left. |
+
+The measurements are from `scripts/cluster-test.sh`: six containers, real
+Redis, 200 viewers through the router, default settings, the nodes killed with
+`docker compose kill`. How long a dead node goes unnoticed is three missed
+heartbeats (`-heartbeat`, one second by default).
 
 ## Running a real cluster
 
@@ -203,9 +239,9 @@ UDP port open for WebRTC (`-rtc-udp`, default 7882) and one port, TCP and UDP,
 reachable by other nodes for the relay (`-relay`, default 7000).
 
 Every node must use the same `-video-codec` (default `vp8`), `-secret` and
-`-auth-secret`. `/stats` and `/metrics` are not protected, so do not expose
-them publicly. The node serves plain HTTP: terminate TLS in front of it, since
-a page served over HTTPS can only reach WHIP and WHEP over HTTPS.
+`-auth-secret`. A page served over HTTPS can only reach WHIP and WHEP over
+HTTPS: give nodes and routers `-tls-cert` and `-tls-key`, or terminate TLS in
+front of them. `Dockerfile` builds a small image with both binaries.
 
 ## What is tested
 
@@ -237,6 +273,31 @@ a page served over HTTPS can only reach WHIP and WHEP over HTTPS.
 - a viewer with no UDP at all receiving over TCP
 - the metrics endpoint
 - draining an edge and the viewer moving to another
+- the origin's fan-out limit sending a second edge to pull from the first
+- a link too slow for two videos pausing the second and keeping both sounds
+- HTTPS on the node
+- hostile requests: bad names, junk and oversized offers, wrong methods, a
+  publisher over the cap, admin endpoints without the token, then the kick
+- a hostile relay peer: no TLS, no proof, a megabyte before proving anything,
+  silence; and 3000 junk datagrams at the media and relay ports during a
+  stream, which goes on without a missing packet
+- a recorded relay hello replayed from another address not moving the stream
+- 45 viewer sessions and 3 publisher sessions coming and going, leaving no
+  session, channel or goroutine behind
+- the registry down for four entry lifetimes: streams continue, a viewer
+  joins through the router, the publisher reconnects, everything re-registers
+- a publisher reconnecting five times: same slot, no gap
+- a plain WHEP player with no data channel, and more publishers than slots
+- an edge at its viewer limit refusing more and the router going elsewhere
+
+Six fuzzers cover the RTP and VP9 parsers, the token verifier, the relay
+datagram handlers and the SDP readers. Fuzzing the token verifier found two
+ways one signed token could be spelled differently and still verify (loose
+base64 padding bits, and line breaks, which Go's decoder skips). Neither let
+anyone change what a token grants; both are closed.
+
+`.github/workflows/ci.yml` runs all of it. It has not been run, as the
+repository has no remote yet.
 - thirty simultaneous joins costing the publisher no more than a few keyframe
   requests
 - both registry implementations against one suite (Redis via an in-process
@@ -253,66 +314,60 @@ has not been tried on a constrained link.
 ## Load
 
 `cmd/yelken-load` publishes synthetic streams, connects viewers in steps and
-reports what the node spent and what the viewers got:
+reports what the node spent and what the viewers got. `-timeline` then prints
+what viewers receive second by second, for watching a failure happen.
 
 ```bash
-yelken -roles origin,edge -loopback -http 127.0.0.1:8090 -pprof 127.0.0.1:6060
-yelken-load -node http://127.0.0.1:8090 -steps 200,500,900
+scripts/loadtest-docker.sh                                   # Linux, in Docker
+NODE_CPUS=0-5 GEN_CPUS=6-13 STEPS=1000,2000 scripts/loadtest-docker.sh
 ```
 
-One run, node and generator together on a 14-core Apple M4 Pro, over
+The script pins the node and the generator to separate CPUs. That matters:
+the generator works about as hard per packet as the node does, and on shared
+CPUs an early run looked like the node collapsing at 2000 viewers when it was
+the generator being starved.
+
+Linux (Docker Desktop on an Apple M4 Pro), node on 6 CPUs, generator on 8,
 loopback, one publisher with 150 kbit/s, 500 kbit/s and 1.5 Mbit/s layers:
 
 | Viewers | Node cores | Sent, Mbit/s | Loss | Latency p50 / p99 | On top layer |
 |---|---|---|---|---|---|
-| 200 | 1.5 | 304 | 0% | 3 / 6 ms | 100% |
-| 500 | 3.2 | 762 | 0% | 6 / 16 ms | 100% |
-| 700 | 4.5 | 1063 | 0% | 10 / 47 ms | 100% |
-| 900 | 5.7 | 1308 | 0.04% | 16 / 133 ms | 95% |
+| 500 | 1.3 | 761 | 0% | 2 / 8 ms | 100% |
+| 1000 | 2.3 | 1525 | 0% | 5 / 14 ms | 100% |
+| 1500 | 4.1 | 2252 | 0% | 10 / 53 ms | 100% |
+| 2000 | 4.7 | 2119 | 1.4% | 17 / 158 ms | 55% |
 
-At 900 the machine itself was out of cores: the generator used as many as the
-node. Read these as "what this laptop does", not as an edge's capacity:
+So six cores carried 1500 viewers at 1.5 Mbit/s each, 2.25 Gbit/s in all, with
+nothing lost. At 2000 the node was past what it could send and moved almost
+half its viewers to lower layers; nobody stalled, but 1.4% of packets were
+dropped on the way down.
 
-- A CPU profile at 500 viewers put 87% of the node's time inside the kernel's
-  UDP send call. Encryption, the bandwidth estimators and all of Yelken's
-  own code together were a few percent. So the figures above measure macOS
-  sending to loopback, about 20 µs per packet, far more than they measure
-  this program.
-- Nothing has been measured on a real network interface or with the
-  generator on another machine. That is the measurement that matters and it
-  has not been done.
+What the load tests changed:
 
-The same test inside a Linux container on the same machine (Docker Desktop,
-14 virtual CPUs shared by node and generator, loopback):
+- **One socket was a ceiling.** With a single UDP socket the node stopped at
+  about 450 Mbit/s on two cores while the rest idled, and latency passed two
+  seconds. One socket per worker removed it.
+- **One system call per packet was the next one.** Each worker is a single
+  thread, and at 13 µs per packet it was full at about 250 viewers. Before
+  batching, the same six cores were clean at 1000 viewers (3.2 cores) and
+  failing at 1500. A first attempt at batching made things worse, because
+  workers flushed each other's sockets and queued behind each other; pinning
+  each viewer to its own worker's socket fixed that.
+- **A deep queue hid overload.** Packets used to wait seconds for a worker
+  that had fallen behind. They are now dropped after 150 ms, the node's
+  viewers are stepped down, and upgrades stop before it gets that far.
 
-| Viewers | Node cores | Sent, Mbit/s | Loss | Latency p50 / p99 | On top layer |
-|---|---|---|---|---|---|
-| 200 | 0.7 | 305 | 0% | 1 / 4 ms | 100% |
-| 500 | 1.6 | 760 | 0% | 3 / 8 ms | 100% |
-| 1000 | 3.5 | 1522 | 0% | 7 / 46 ms | 100% |
-| 1500 | 4.9 | 1694 | 1.5% | 15 / 148 ms | 4% |
-| 2000 | 4.7 | 780 | 12% | 13 / 164 ms | 3% |
+A profile at 1000 viewers after batching: about 20% of the node's time in
+system calls, 14% in memory allocation, 8% reading the clock, and roughly a
+fifth in the bandwidth estimator's per-packet bookkeeping, all but the first
+inside Pion.
 
-On Linux a viewer costs about half what it does on macOS. 1000 viewers at
-1.5 Mbit/s each were clean. At 1500 the node and generator together were using
-most of the machine and the node shed quality; at 2000 that was not enough and
-viewers lost packets and stalled. Whether the node or the generator gave out
-first at 2000 cannot be told from one machine.
+On macOS the same node costs about twice as much per viewer, nearly all of it
+the kernel's UDP send path, which cannot be batched there.
 
-A Linux profile at 1000 viewers put 30% of the node's time in the UDP send
-call, about 9% in memory allocation and about 6% in SRTP encryption, with the
-rest spread through Pion's send path and the estimator's per-packet
-bookkeeping. Batching sends would help, and so would a lighter estimator.
-
-Back on macOS, pushed past what the machine can do, to 1200 viewers, the node shed quality
-rather than fall behind: half the viewers were on lower layers, median latency
-was 12 ms and the 99th percentile 144 ms, with 0.5% loss and no stalls. Figures
-at and beyond 900 viewers moved a good deal between runs, because the
-generator was starved too.
-
-The first run found the single-socket ceiling: with one socket the node stopped
-at about 450 Mbit/s (300 viewers) using two cores while the others idled, and
-latency passed two seconds. Sending through one socket per CPU removed it.
+What has not been measured: a real network interface, the generator on
+another machine, more than one publisher per channel, or anything beyond
+loopback latency and loss.
 
 ## Not built yet
 
@@ -320,28 +375,28 @@ These are known gaps, roughly in the order they matter:
 
 - **Smoother upgrades.** A trial of a layer that does not fit costs the
   viewer a second or so of delay or loss before it is undone. Probing with
-  padding before switching would avoid that. When even the lowest layers do
-  not fit, nothing is paused.
+  padding before switching would avoid that.
 - **More of SVC.** Only VP9 spatial layers are selected. Temporal layers are
   always forwarded whole, so frame rate is never traded for bitrate. AV1 SVC
   is not supported: it needs the dependency descriptor header extension
   parsed and rewritten. If the first packet of an upper layer arrives late at
   the keyframe where a viewer moves up, that viewer's picture can break until
   it asks for another keyframe.
-- **Batched sends** (`sendmmsg`, UDP GSO). Each packet to each viewer is its
-  own system call, and that call is where nearly all of a node's time goes.
+- **A lighter estimator.** About a fifth of a node's CPU on Linux goes to
+  the bandwidth estimator's per-packet bookkeeping inside Pion. Replacing it
+  is the largest remaining saving and the riskiest: it decides everyone's
+  picture quality.
+- **UDP GSO**, which would cut the cost of sending further than `sendmmsg`.
+- **IPv6.** Media is IPv4 only.
 - **Viewer cost.** A viewer costs about 25 goroutines and half a megabyte of
   heap, most of it inside Pion's per-connection machinery.
-- **Relay trees within a region.** An edge in the origin's own region always
-  pulls from the origin, however many edges there are. The case of two
-  relaying nodes losing their upstream at the same moment and briefly choosing
-  each other is handled in code but not covered by a test.
-- **TLS on the node's HTTP port**, and protection for `/stats` and
-  `/metrics`.
-- **Token revocation.** A token is good until it expires.
-- **Publisher reconnect smoothing.** When an origin dies the viewer waits for
-  the publisher to reconnect. In the test that took about 1.7 seconds with
-  a 400 ms registry TTL; with the default 6-second TTL it will be longer.
+- **Relay tree corner.** Two relaying nodes losing their upstream at the
+  same moment and briefly choosing each other is handled in code but not
+  covered by a test.
+- **Token revocation.** A token is good until it expires; kicking ends a
+  session but does not stop its holder reconnecting.
+- **Origin failover is not seamless.** Viewers lose their picture for about
+  four seconds while the publisher finds the new origin.
 - **Simulcast layer order** is taken from the offer, lowest first, which is
   what browsers send. Encoders that list layers the other way round will have
   them numbered backwards.
@@ -363,4 +418,6 @@ internal/node      wiring, heartbeat, pull loop, drain
 internal/synth     synthetic publisher shared by tests and the load generator
 web                demo pages and the viewer client (player.js)
 test               end-to-end tests
+deploy             Compose file for a cluster of separate processes with Redis
+scripts            load test and cluster failure test, both in Docker
 ```
