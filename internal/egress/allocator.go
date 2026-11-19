@@ -1,0 +1,135 @@
+package egress
+
+import "yelken/internal/media"
+
+// demand describes one video stream to the allocator.
+type demand struct {
+	rates [media.MaxLayers]int // bits per second of each active layer; 0 means inactive
+	max   int                  // the viewer's own cap; negative means paused
+}
+
+// effective returns the layer a stream actually gets under a limit: the
+// highest active layer at or below both the limit and the viewer's cap, or
+// failing that the lowest active layer. It returns -1 for a stream that is
+// paused or has no active layer.
+func (d demand) effective(limit int) int {
+	if d.max < 0 {
+		return -1
+	}
+	for l := min(limit, d.max, media.MaxLayers-1); l >= 0; l-- {
+		if d.rates[l] > 0 {
+			return l
+		}
+	}
+	for l := 0; l < media.MaxLayers; l++ {
+		if d.rates[l] > 0 {
+			return l
+		}
+	}
+	return -1
+}
+
+// next returns the active layer just above what the stream gets now, or -1
+// if there is none within the viewer's cap.
+func (d demand) next(limit int) int {
+	cur := d.effective(limit)
+	if cur < 0 {
+		return -1
+	}
+	for l := cur + 1; l <= min(d.max, media.MaxLayers-1); l++ {
+		if d.rates[l] > 0 {
+			return l
+		}
+	}
+	return -1
+}
+
+func (d demand) cost(limit int) int {
+	if l := d.effective(limit); l >= 0 {
+		return d.rates[l]
+	}
+	return 0
+}
+
+// allocate spends a bitrate budget across streams and returns a layer limit
+// for each. Every stream keeps at least its lowest layer even if that
+// exceeds the budget: a frozen tile is worse than a congested link. Starting
+// from the given limits (or from the lowest layers if start is nil), it then
+// raises streams one layer at a time, always the one currently on the lowest
+// layer, for as long as the next step fits.
+func allocate(budget int, ds []demand, start []int) []int {
+	limits := make([]int, len(ds))
+	spent := 0
+	for i, d := range ds {
+		if start != nil {
+			limits[i] = start[i]
+		}
+		limits[i] = max(d.effective(limits[i]), 0)
+		spent += d.cost(limits[i])
+	}
+	for {
+		best, bestLayer, bestDelta := -1, media.MaxLayers, 0
+		for i, d := range ds {
+			n := d.next(limits[i])
+			if n < 0 {
+				continue
+			}
+			delta := d.rates[n] - d.cost(limits[i])
+			if spent+delta > budget {
+				continue
+			}
+			if cur := d.effective(limits[i]); cur < bestLayer {
+				best, bestLayer, bestDelta = i, cur, delta
+			}
+		}
+		if best < 0 {
+			return limits
+		}
+		limits[best] = ds[best].next(limits[best])
+		spent += bestDelta
+	}
+}
+
+// stepUp raises one stream by one layer regardless of budget: the stream on
+// the lowest layer that has somewhere to go. It reports whether anything
+// changed. This is how the controller probes for capacity the estimator has
+// not seen yet.
+func stepUp(ds []demand, limits []int) bool {
+	best, bestLayer := -1, media.MaxLayers
+	for i, d := range ds {
+		if d.next(limits[i]) < 0 {
+			continue
+		}
+		if cur := d.effective(limits[i]); cur < bestLayer {
+			best, bestLayer = i, cur
+		}
+	}
+	if best < 0 {
+		return false
+	}
+	limits[best] = ds[best].next(limits[best])
+	return true
+}
+
+// stepDown lowers one stream by one layer: the stream on the highest layer
+// that has somewhere to go. It reports whether anything changed.
+func stepDown(ds []demand, limits []int) bool {
+	best, bestLayer, bestTo := -1, 0, 0
+	for i, d := range ds {
+		cur := d.effective(limits[i])
+		if cur <= bestLayer {
+			continue
+		}
+		for l := cur - 1; l >= 0; l-- {
+			if d.rates[l] > 0 {
+				best, bestLayer, bestTo = i, cur, l
+				break
+			}
+		}
+	}
+	if best < 0 {
+		return false
+	}
+	limits[best] = bestTo
+	return true
+}

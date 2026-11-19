@@ -1,0 +1,109 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Yelken · publish</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 16px; background: #111; color: #eee; }
+  input, button { font: inherit; padding: 6px 10px; }
+  input { width: min(480px, 100%); }
+  video { width: min(640px, 100%); background: #000; border-radius: 8px; margin-top: 16px; display: block; }
+</style>
+<h3>Publish</h3>
+<p>
+  <input id="url" placeholder="WHIP URL">
+  <button id="go">Publish</button> <button id="stop">Stop</button>
+  <span id="status"></span>
+</p>
+<video id="preview" autoplay playsinline muted></video>
+<script type="module">
+const $ = (id) => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const name = params.get('publisher') || 'pub-' + Math.random().toString(36).slice(2, 6);
+$('url').value = params.get('url') || `${location.origin}/whip/${params.get('channel') || 'demo'}?publisher=${name}`
+  + (params.get('token') ? `&token=${params.get('token')}` : '');
+
+let pc, resource, media, stopped = true, timer;
+const status = (s) => ($('status').textContent = s);
+
+async function connect() {
+  media ??= params.get('source') === 'canvas'
+    ? testPattern()
+    : await navigator.mediaDevices.getUserMedia({ audio: true, video: { width: 1280, height: 720 } });
+  $('preview').srcObject = media;
+  pc = new RTCPeerConnection();
+  pc.addTransceiver(media.getAudioTracks()[0], { direction: 'sendonly' });
+  // By default, three simulcast layers, lowest first: that order is how the
+  // origin numbers them. With ?svc=L3T3_KEY (or another scalability mode) the
+  // layers go inside one stream instead, which needs a cluster started with
+  // -video-codec vp9.
+  const svc = params.get('svc');
+  pc.addTransceiver(media.getVideoTracks()[0], {
+    direction: 'sendonly',
+    sendEncodings: svc ? [{ scalabilityMode: svc, maxBitrate: 2_000_000 }] : [
+      { rid: 'q', scaleResolutionDownBy: 4, maxBitrate: 150_000 },
+      { rid: 'h', scaleResolutionDownBy: 2, maxBitrate: 500_000 },
+      { rid: 'f', maxBitrate: 1_500_000 },
+    ],
+  });
+  const me = pc;
+  pc.onconnectionstatechange = () => {
+    if (me !== pc) return;
+    status(pc.connectionState);
+    if (pc.connectionState === 'failed') retry();
+  };
+  await pc.setLocalDescription(await pc.createOffer());
+  // The router redirects to the origin that owns the channel.
+  const res = await fetch($('url').value, {
+    method: 'POST', headers: { 'Content-Type': 'application/sdp' }, body: pc.localDescription.sdp,
+  });
+  if (res.status !== 201) throw new Error(`WHIP ${res.status}: ${await res.text()}`);
+  const location = res.headers.get('Location');
+  resource = location ? new URL(location, res.url).href : null;
+  await pc.setRemoteDescription({ type: 'answer', sdp: await res.text() });
+}
+
+// testPattern is a camera-free source: a moving clock drawn on a canvas and
+// a quiet tone. Open the page with ?source=canvas to use it.
+function testPattern() {
+  const canvas = Object.assign(document.createElement('canvas'), { width: 1280, height: 720 });
+  const g = canvas.getContext('2d');
+  setInterval(() => {
+    const t = performance.now() / 1000;
+    g.fillStyle = `hsl(${(t * 40) % 360} 60% 30%)`;
+    g.fillRect(0, 0, 1280, 720);
+    g.fillStyle = '#fff';
+    g.font = '96px system-ui';
+    g.fillText(name, 60, 160);
+    g.fillText(new Date().toISOString().slice(11, 23), 60, 300);
+    g.fillRect(((t * 300) % 1280) - 40, 500, 80, 80);
+  }, 33);
+  const stream = canvas.captureStream(30);
+  const audio = new AudioContext();
+  const osc = audio.createOscillator(), gain = audio.createGain(), out = audio.createMediaStreamDestination();
+  gain.gain.value = 0.02;
+  osc.connect(gain).connect(out);
+  osc.start();
+  stream.addTrack(out.stream.getAudioTracks()[0]);
+  return stream;
+}
+
+function retry() {
+  if (stopped || timer) return;
+  status('reconnecting');
+  timer = setTimeout(() => { timer = null; start(); }, 1000);
+}
+
+async function start() {
+  pc?.close();
+  try { await connect(); } catch (err) { status(String(err)); retry(); }
+}
+
+$('go').onclick = () => { stopped = false; start(); };
+$('stop').onclick = () => {
+  stopped = true;
+  clearTimeout(timer); timer = null;
+  if (resource) fetch(resource, { method: 'DELETE' }).catch(() => {});
+  pc?.close();
+  status('stopped');
+};
+</script>

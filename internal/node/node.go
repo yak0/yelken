@@ -1,0 +1,653 @@
+// Package node wires the pieces into one running process. A node can accept
+// publishers (origin), serve viewers (edge), or both, and every node can feed
+// other nodes over the relay.
+package node
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"net"
+	"net/http"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"yelken/internal/auth"
+	"yelken/internal/egress"
+	"yelken/internal/httpx"
+	"yelken/internal/hub"
+	"yelken/internal/ingest"
+	"yelken/internal/registry"
+	"yelken/internal/relay"
+	"yelken/internal/rtc"
+)
+
+type Config struct {
+	ID     string
+	Region string
+	Origin bool // accept publishers
+	Edge   bool // serve viewers
+
+	HTTPAddr  string // listen address for WHIP, WHEP and admin
+	PublicURL string // how clients reach HTTPAddr; derived if empty
+
+	RelayAddr      string // listen address for other nodes, TCP and UDP on one port
+	RelayAdvertise string // how other nodes reach RelayAddr; derived if empty
+	Secret         string // shared by every node in the cluster
+	AuthSecret     string // signs publish and view tokens; empty leaves the node open
+	AdminToken     string // required for /admin endpoints when set
+
+	RTC rtc.Config
+
+	Slots            int
+	MaxViewers       int
+	Workers          int
+	KeyframeInterval time.Duration
+	Heartbeat        time.Duration
+	TTL              time.Duration // registry entries expire this long after the last heartbeat
+	PullLinger       time.Duration // keep pulling a channel this long after its last viewer leaves
+
+	Registry registry.Registry
+	Static   fs.FS // optional demo pages served at /
+}
+
+func (c *Config) defaults() {
+	if c.Slots == 0 {
+		c.Slots = 6
+	}
+	if c.Workers == 0 {
+		c.Workers = runtime.GOMAXPROCS(0)
+	}
+	if c.Heartbeat == 0 {
+		c.Heartbeat = 2 * time.Second
+	}
+	if c.TTL == 0 {
+		c.TTL = 3 * c.Heartbeat
+	}
+	if c.PullLinger == 0 {
+		c.PullLinger = 30 * time.Second
+	}
+	if c.RTC.VideoCodec == "" {
+		c.RTC.VideoCodec = "vp8"
+	}
+	if c.HTTPAddr == "" {
+		c.HTTPAddr = "127.0.0.1:0"
+	}
+	if c.RelayAddr == "" {
+		c.RelayAddr = "127.0.0.1:0"
+	}
+}
+
+type Node struct {
+	cfg    Config
+	hub    *hub.Hub
+	engine *rtc.Engine
+	mux    *relay.Mux
+	relay  *relay.Server
+	ingest *ingest.Ingest
+	egress *egress.Egress
+	http   *http.Server
+
+	draining atomic.Bool
+	killed   atomic.Bool
+
+	lastDropped atomic.Uint64
+	cancel      context.CancelFunc
+	ctx         context.Context
+	wg          sync.WaitGroup
+
+	mu      sync.Mutex
+	pullers map[*hub.Channel]*puller
+	stopped bool
+}
+
+type puller struct {
+	cancel context.CancelFunc
+	linger *time.Timer
+}
+
+func Start(cfg Config) (*Node, error) {
+	cfg.defaults()
+	if cfg.ID == "" || cfg.Registry == nil {
+		return nil, fmt.Errorf("node: ID and Registry are required")
+	}
+	engine, err := rtc.New(cfg.RTC)
+	if err != nil {
+		return nil, err
+	}
+	relayLn, relayUDP, err := listenRelay(cfg.RelayAddr)
+	if err != nil {
+		engine.Close()
+		return nil, err
+	}
+	httpLn, err := net.Listen("tcp", cfg.HTTPAddr)
+	if err != nil {
+		engine.Close()
+		relayLn.Close()
+		relayUDP.Close()
+		return nil, err
+	}
+	if cfg.PublicURL == "" {
+		cfg.PublicURL = "http://" + httpLn.Addr().String()
+	}
+	if cfg.RelayAdvertise == "" {
+		cfg.RelayAdvertise = relayLn.Addr().String()
+	}
+
+	n := &Node{cfg: cfg, engine: engine, pullers: map[*hub.Channel]*puller{}}
+	n.ctx, n.cancel = context.WithCancel(context.Background())
+	n.hub = hub.New(hub.NewPool(cfg.Workers, 8192))
+	n.hub.OnDemand = n.onDemand
+	n.mux = relay.NewMux(relayUDP)
+	if n.relay, err = relay.NewServer(n.hub, n.mux, relayLn, cfg.Secret); err != nil {
+		return nil, err
+	}
+	go n.relay.Serve()
+	if cfg.Secret == "" {
+		slog.Warn("no cluster secret: any machine that can reach the relay port can pull this node's streams")
+	}
+
+	n.ingest = ingest.New(ingest.Options{
+		Hub: n.hub, Engine: engine, PublicURL: cfg.PublicURL,
+		KeyframeInterval: cfg.KeyframeInterval,
+		Claim:            n.claim,
+		Release: func(channel string) {
+			if n.killed.Load() {
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			cfg.Registry.ReleaseChannel(ctx, channel, cfg.ID)
+		},
+		Draining: n.draining.Load,
+		Guard:    auth.Guard{Secret: []byte(cfg.AuthSecret)},
+	})
+	n.egress = egress.New(egress.Options{
+		Hub: n.hub, Engine: engine, PublicURL: cfg.PublicURL,
+		Slots: cfg.Slots, MaxViewers: cfg.MaxViewers, Draining: n.draining.Load,
+		Guard: auth.Guard{Secret: []byte(cfg.AuthSecret)},
+	})
+
+	n.http = &http.Server{Handler: n.routes()}
+	go n.http.Serve(httpLn)
+
+	n.beat()
+	n.wg.Add(1)
+	go n.heartbeat()
+	slog.Info("node started", "id", cfg.ID, "origin", cfg.Origin, "edge", cfg.Edge,
+		"http", cfg.PublicURL, "relay", cfg.RelayAdvertise, "rtc_udp", engine.Port)
+	return n, nil
+}
+
+// listenRelay opens TCP and UDP on the same port number, so a node has one
+// relay address to advertise.
+func listenRelay(addr string) (net.Listener, *net.UDPConn, error) {
+	var lastErr error
+	for range 10 {
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			return nil, nil, err
+		}
+		tcp := ln.Addr().(*net.TCPAddr)
+		udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: tcp.IP, Port: tcp.Port})
+		if err == nil {
+			udp.SetReadBuffer(8 << 20)
+			udp.SetWriteBuffer(8 << 20)
+			return ln, udp, nil
+		}
+		ln.Close()
+		lastErr = err
+	}
+	return nil, nil, lastErr
+}
+
+func (n *Node) routes() http.Handler {
+	mux := http.NewServeMux()
+	only := func(method string, enabled bool, h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case !enabled:
+				httpx.CORS(w, r)
+				http.Error(w, "this node does not have that role", http.StatusNotFound)
+			case r.Method == method || r.Method == http.MethodOptions:
+				h(w, r)
+			default:
+				httpx.CORS(w, r)
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			}
+		}
+	}
+	mux.HandleFunc("/whip/{channel}", only(http.MethodPost, n.cfg.Origin, n.ingest.HandlePost))
+	mux.HandleFunc("/whip/{channel}/{id}", only(http.MethodDelete, n.cfg.Origin, n.ingest.HandleDelete))
+	mux.HandleFunc("/whep/{channel}", only(http.MethodPost, n.cfg.Edge, n.egress.HandlePost))
+	mux.HandleFunc("/whep/{channel}/{id}", only(http.MethodDelete, n.cfg.Edge, n.egress.HandleDelete))
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
+	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, r *http.Request) {
+		httpx.CORS(w, r)
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(n.Stats())
+	})
+	mux.HandleFunc("GET /metrics", n.metrics)
+	mux.HandleFunc("POST /admin/drain", func(w http.ResponseWriter, r *http.Request) {
+		if t := n.cfg.AdminToken; t != "" && subtle.ConstantTimeCompare([]byte(auth.FromRequest(r)), []byte(t)) != 1 {
+			http.Error(w, "admin token required", http.StatusUnauthorized)
+			return
+		}
+		go n.Drain(30 * time.Second)
+		w.WriteHeader(http.StatusAccepted)
+	})
+	if n.cfg.Static != nil {
+		mux.Handle("/", http.FileServerFS(n.cfg.Static))
+	}
+	return mux
+}
+
+// claim tries to make this node the channel's origin. It returns the base
+// URL of the current owner if that is another live node, and "" if the
+// publisher should be accepted here. A registry failure also returns "":
+// taking the publisher is better than turning it away.
+func (n *Node) claim(ctx context.Context, channel string) string {
+	owner, err := n.cfg.Registry.ClaimChannel(ctx, channel, n.cfg.ID, n.cfg.TTL)
+	if err != nil || owner == n.cfg.ID {
+		return ""
+	}
+	info, ok, err := n.cfg.Registry.Node(ctx, owner)
+	if err != nil || !ok {
+		return ""
+	}
+	return info.HTTPURL
+}
+
+func (n *Node) info() registry.NodeInfo {
+	info := registry.NodeInfo{
+		ID: n.cfg.ID, Region: n.cfg.Region, Origin: n.cfg.Origin, Edge: n.cfg.Edge,
+		HTTPURL: n.cfg.PublicURL, RelayAddr: n.cfg.RelayAdvertise,
+		Viewers: n.egress.Count(), MaxViewers: n.cfg.MaxViewers, Publishers: n.ingest.Count(),
+		Draining: n.draining.Load(),
+	}
+	// Dropping media means this node has more viewers than it can serve.
+	// Saying so makes the router send new ones elsewhere.
+	dropped := n.hub.Pool.Dropped()
+	info.Overloaded = dropped > n.lastDropped.Swap(dropped)
+	for _, c := range n.hub.Channels() {
+		if hops := c.Hops(); hops >= 0 && len(c.Tracks()) > 0 {
+			info.Channels = append(info.Channels, c.Name)
+			if info.Hops == nil {
+				info.Hops = map[string]int{}
+			}
+			info.Hops[c.Name] = hops
+		}
+	}
+	return info
+}
+
+// beat refreshes everything this node has in the registry. If the node dies
+// the entries simply stop being refreshed and expire, which is the whole
+// failure-detection mechanism.
+func (n *Node) beat() {
+	ctx, cancel := context.WithTimeout(n.ctx, n.cfg.Heartbeat)
+	defer cancel()
+	if err := n.cfg.Registry.PutNode(ctx, n.info(), n.cfg.TTL); err != nil {
+		slog.Warn("registry heartbeat failed; continuing with existing sessions", "err", err)
+		return
+	}
+	for _, c := range n.hub.Channels() {
+		if c.HasLocal() {
+			if owner, err := n.cfg.Registry.ClaimChannel(ctx, c.Name, n.cfg.ID, n.cfg.TTL); err == nil && owner != n.cfg.ID {
+				slog.Warn("channel is owned by another origin", "channel", c.Name, "owner", owner)
+			}
+		}
+	}
+}
+
+func (n *Node) heartbeat() {
+	defer n.wg.Done()
+	tick := time.NewTicker(n.cfg.Heartbeat)
+	defer tick.Stop()
+	for {
+		select {
+		case <-n.ctx.Done():
+			return
+		case <-tick.C:
+			n.beat()
+			n.hub.Sweep(time.Minute)
+		}
+	}
+}
+
+// onDemand starts pulling a channel from upstream when it gains its first
+// local consumer and stops, after a grace period, when it loses its last.
+func (n *Node) onDemand(c *hub.Channel, wanted bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.stopped {
+		return
+	}
+	p := n.pullers[c]
+	if wanted {
+		if p != nil {
+			if p.linger != nil {
+				p.linger.Stop()
+				p.linger = nil
+			}
+			return
+		}
+		ctx, cancel := context.WithCancel(n.ctx)
+		n.pullers[c] = &puller{cancel: cancel}
+		n.wg.Add(1)
+		go n.pull(ctx, c)
+		return
+	}
+	if p == nil {
+		return
+	}
+	p.linger = time.AfterFunc(n.cfg.PullLinger, func() {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if n.pullers[c] == p && c.Demand() == 0 {
+			p.cancel()
+			delete(n.pullers, c)
+		}
+	})
+}
+
+const (
+	// maxRelayHops is the deepest a node may sit in a relay tree. A node
+	// only pulls from nodes closer to the origin than this, which is also
+	// what keeps two nodes from ending up pulling from each other.
+	maxRelayHops = 2
+	// relayPatience is how long a node waits for a relaying upstream to
+	// have media before giving up on it.
+	relayPatience = 3 * time.Second
+	// directFor is how long a node then pulls only from the origin.
+	directFor = 15 * time.Second
+)
+
+// pull keeps a channel flowing into this node. It is the self-healing loop:
+// whenever the upstream connection breaks, the channel moves to another
+// origin, or a relaying upstream turns out to have nothing, it chooses again
+// and reconnects. Viewers stay connected to this node throughout.
+func (n *Node) pull(ctx context.Context, c *hub.Channel) {
+	defer n.wg.Done()
+	reg := n.cfg.Registry
+	wait := time.Duration(0)
+	var directUntil time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		wait = 500 * time.Millisecond
+		if c.HasLocal() {
+			continue // we are the origin for this channel
+		}
+		owner, ok, err := reg.ChannelOwner(ctx, c.Name)
+		if err != nil || !ok || owner == n.cfg.ID {
+			continue
+		}
+		up, ok, err := reg.Node(ctx, owner)
+		if err != nil || !ok {
+			continue
+		}
+		if time.Now().After(directUntil) {
+			if relay, found := n.nearbyRelay(ctx, c.Name, up); found {
+				up = relay
+			}
+		}
+		client, err := relay.Dial(ctx, n.mux, n.hub, c, up.RelayAddr, n.cfg.Secret, n.cfg.ID)
+		if err != nil {
+			slog.Warn("relay dial failed", "channel", c.Name, "upstream", up.ID, "err", err)
+			if up.ID != owner {
+				directUntil = time.Now().Add(directFor)
+			}
+			continue
+		}
+		slog.Info("pulling channel", "node", n.cfg.ID, "channel", c.Name, "upstream", up.ID, "origin", owner)
+		if !n.follow(ctx, c, client, owner, up.ID != owner) {
+			directUntil = time.Now().Add(directFor)
+		}
+		client.Close()
+		wait = 0
+	}
+}
+
+// nearbyRelay looks for a node in this node's region that already carries
+// the channel, to pull from instead of an origin in another region. One
+// node per region then holds the long-distance link and the rest feed off
+// it, so the origin's work does not grow with the number of edges.
+func (n *Node) nearbyRelay(ctx context.Context, channel string, origin registry.NodeInfo) (registry.NodeInfo, bool) {
+	if n.cfg.Region == "" || origin.Region == n.cfg.Region {
+		return registry.NodeInfo{}, false
+	}
+	nodes, err := n.cfg.Registry.Nodes(ctx)
+	if err != nil {
+		return registry.NodeInfo{}, false
+	}
+	var best registry.NodeInfo
+	bestHops, found := maxRelayHops, false
+	for _, m := range nodes {
+		hops, carries := m.Hops[channel]
+		if !carries || m.ID == n.cfg.ID || m.ID == origin.ID || m.Region != n.cfg.Region || m.Draining || m.Overloaded {
+			continue
+		}
+		if hops < bestHops || (hops == bestHops && found && m.Viewers < best.Viewers) {
+			best, bestHops, found = m, hops, true
+		}
+	}
+	return best, found
+}
+
+// follow blocks while the upstream connection is good. It returns true when
+// the connection simply ended or the channel moved to another origin, and
+// false when a relaying upstream proved useless: it has no media of its own,
+// or it sits too deep in the tree. While the registry is unreachable the
+// existing connection is kept.
+func (n *Node) follow(ctx context.Context, c *hub.Channel, client *relay.Client, owner string, viaRelay bool) bool {
+	check := time.NewTicker(time.Second)
+	defer check.Stop()
+	started := time.Now()
+	for {
+		select {
+		case <-ctx.Done():
+			return true
+		case <-client.Done():
+			slog.Warn("upstream lost", "node", n.cfg.ID, "channel", c.Name)
+			return true
+		case <-check.C:
+			if now, ok, err := n.cfg.Registry.ChannelOwner(ctx, c.Name); err == nil && ok && now != owner {
+				slog.Info("channel moved", "node", n.cfg.ID, "channel", c.Name, "from", owner, "to", now)
+				return true
+			}
+			if !viaRelay {
+				continue
+			}
+			hops := client.UpstreamHops()
+			if hops+1 > maxRelayHops || (hops < 0 && time.Since(started) > relayPatience) {
+				slog.Warn("relay upstream is no use; going to the origin", "node", n.cfg.ID, "channel", c.Name, "upstream_hops", hops)
+				return false
+			}
+			if hops >= 0 {
+				started = time.Now() // it has media now; the patience clock restarts if it loses it
+			}
+		}
+	}
+}
+
+// Drain takes the node out of rotation: the router stops sending it new
+// sessions, viewers are asked to reconnect elsewhere, and the node shuts down
+// once they have left or the grace period ends.
+func (n *Node) Drain(grace time.Duration) {
+	if n.draining.Swap(true) {
+		return
+	}
+	n.beat()
+	n.egress.AskReconnect()
+	deadline := time.Now().Add(grace)
+	for time.Now().Before(deadline) && n.egress.Count() > 0 {
+		time.Sleep(100 * time.Millisecond)
+	}
+	n.Close()
+}
+
+// Close shuts down cleanly and removes the node from the registry.
+func (n *Node) Close() { n.shutdown(true) }
+
+// Kill stops the node without telling the registry, like a crash would.
+func (n *Node) Kill() { n.shutdown(false) }
+
+func (n *Node) shutdown(clean bool) {
+	n.mu.Lock()
+	if n.stopped {
+		n.mu.Unlock()
+		return
+	}
+	n.stopped = true
+	for _, p := range n.pullers {
+		if p.linger != nil {
+			p.linger.Stop()
+		}
+	}
+	n.mu.Unlock()
+
+	n.killed.Store(!clean)
+	n.cancel()
+	n.http.Close()
+	n.relay.Close()
+	n.wg.Wait()
+	if clean {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		for _, c := range n.hub.Channels() {
+			if c.HasLocal() {
+				n.cfg.Registry.ReleaseChannel(ctx, c.Name, n.cfg.ID)
+			}
+		}
+		n.cfg.Registry.RemoveNode(ctx, n.cfg.ID)
+		cancel()
+	}
+	n.ingest.CloseAll()
+	n.egress.CloseAll()
+	n.mux.Close()
+	n.engine.Close()
+	n.hub.Pool.Close()
+}
+
+// Pool is the node's fan-out worker pool.
+func (n *Node) Pool() *hub.Pool { return n.hub.Pool }
+
+func (n *Node) ID() string           { return n.cfg.ID }
+func (n *Node) URL() string          { return n.cfg.PublicURL }
+func (n *Node) Viewers() int         { return n.egress.Count() }
+func (n *Node) Publishers() int      { return n.ingest.Count() }
+func (n *Node) RelayMux() *relay.Mux { return n.mux }
+
+type TrackStats struct {
+	hub.TrackInfo
+	Local  bool             `json:"local"`
+	Sinks  int              `json:"sinks"`
+	Layers []hub.LayerStats `json:"layers"`
+}
+
+type ChannelStats struct {
+	Name   string       `json:"name"`
+	Demand int          `json:"demand"`
+	Tracks []TrackStats `json:"tracks"`
+}
+
+type Stats struct {
+	ID         string         `json:"id"`
+	Region     string         `json:"region,omitempty"`
+	Draining   bool           `json:"draining"`
+	Viewers    int            `json:"viewers"`
+	Publishers int            `json:"publishers"`
+	Dropped    uint64         `json:"dropped_packets"` // by fan-out workers that fell behind
+	Channels   []ChannelStats `json:"channels"`
+
+	// Sent to viewers since the node started.
+	SentPackets uint64 `json:"sent_packets"`
+	SentBytes   uint64 `json:"sent_bytes"`
+	Resent      uint64 `json:"resent_packets"`
+
+	Downstreams int `json:"relay_downstreams"` // nodes pulling from this one
+	Pulling     int `json:"relay_pulling"`     // channels this node pulls from upstream
+
+	// Of the whole process, which may hold more than this node.
+	CPUSeconds float64 `json:"cpu_seconds"`
+	HeapMB     float64 `json:"heap_mb"`
+	Goroutines int     `json:"goroutines"`
+}
+
+func (n *Node) Stats() Stats {
+	now := time.Now().UnixNano()
+	s := Stats{
+		ID: n.cfg.ID, Region: n.cfg.Region, Draining: n.draining.Load(),
+		Viewers: n.egress.Count(), Publishers: n.ingest.Count(), Dropped: n.hub.Pool.Dropped(),
+		Channels: []ChannelStats{},
+	}
+	s.SentPackets, s.SentBytes, s.Resent = n.egress.Sent.Packets.Load(), n.egress.Sent.Bytes.Load(), n.egress.Sent.Resent.Load()
+	s.Downstreams = n.relay.Downstreams()
+	n.mu.Lock()
+	s.Pulling = len(n.pullers)
+	n.mu.Unlock()
+	var ru syscall.Rusage
+	if syscall.Getrusage(syscall.RUSAGE_SELF, &ru) == nil {
+		s.CPUSeconds = time.Duration(ru.Utime.Nano() + ru.Stime.Nano()).Seconds()
+	}
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+	s.HeapMB = float64(mem.HeapAlloc) / (1 << 20)
+	s.Goroutines = runtime.NumGoroutine()
+	for _, c := range n.hub.Channels() {
+		cs := ChannelStats{Name: c.Name, Demand: c.Demand(), Tracks: []TrackStats{}}
+		for _, t := range c.Tracks() {
+			cs.Tracks = append(cs.Tracks, TrackStats{TrackInfo: t.Info, Local: t.Local, Sinks: t.SinkCount(), Layers: t.Stats(now)})
+		}
+		s.Channels = append(s.Channels, cs)
+	}
+	return s
+}
+
+// metrics serves the node's counters in the Prometheus text format.
+func (n *Node) metrics(w http.ResponseWriter, _ *http.Request) {
+	s := n.Stats()
+	channels := 0
+	for _, c := range s.Channels {
+		if len(c.Tracks) > 0 {
+			channels++
+		}
+	}
+	flag := func(b bool) float64 {
+		if b {
+			return 1
+		}
+		return 0
+	}
+	labels := fmt.Sprintf(`{node=%q,region=%q}`, s.ID, s.Region)
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+	for _, m := range []struct {
+		name, kind, help string
+		value            float64
+	}{
+		{"yelken_viewers", "gauge", "Viewers connected to this node.", float64(s.Viewers)},
+		{"yelken_publishers", "gauge", "Publishers connected to this node.", float64(s.Publishers)},
+		{"yelken_channels", "gauge", "Channels this node currently carries.", float64(channels)},
+		{"yelken_draining", "gauge", "1 while the node is being drained.", flag(s.Draining)},
+		{"yelken_relay_downstreams", "gauge", "Nodes pulling channels from this node.", float64(s.Downstreams)},
+		{"yelken_relay_pulling", "gauge", "Channels this node pulls from an upstream node.", float64(s.Pulling)},
+		{"yelken_sent_packets_total", "counter", "RTP packets sent to viewers.", float64(s.SentPackets)},
+		{"yelken_sent_bytes_total", "counter", "RTP payload bytes sent to viewers.", float64(s.SentBytes)},
+		{"yelken_resent_packets_total", "counter", "RTP packets resent to viewers on request.", float64(s.Resent)},
+		{"yelken_dropped_packets_total", "counter", "Packets fan-out workers were too far behind to send. Rising means the node is overloaded.", float64(s.Dropped)},
+		{"yelken_process_cpu_seconds_total", "counter", "CPU time used by the process.", s.CPUSeconds},
+		{"yelken_process_heap_bytes", "gauge", "Heap in use by the process.", s.HeapMB * (1 << 20)},
+		{"yelken_process_goroutines", "gauge", "Goroutines in the process.", float64(s.Goroutines)},
+	} {
+		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n%s%s %g\n", m.name, m.help, m.name, m.kind, m.name, labels, m.value)
+	}
+}

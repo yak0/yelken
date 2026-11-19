@@ -1,0 +1,80 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Yelken · watch</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 16px; background: #111; color: #eee; }
+  input, button { font: inherit; padding: 6px 10px; }
+  input { width: min(480px, 100%); }
+  #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; margin-top: 16px; }
+  .slot { background: #1c1c1c; border-radius: 8px; overflow: hidden; }
+  .slot video { width: 100%; aspect-ratio: 16/9; background: #000; display: block; }
+  .slot .bar { display: flex; gap: 6px; align-items: center; padding: 6px 8px; flex-wrap: wrap; }
+  .slot .name { flex: 1; }
+  .slot.empty { opacity: .35; }
+  button.on { background: #2d6cdf; color: #fff; border-color: #2d6cdf; }
+</style>
+<h3>Watch</h3>
+<p>
+  <input id="url" placeholder="WHEP URL">
+  <button id="go">Watch</button> <button id="stop">Stop</button>
+  <span id="status"></span> <span id="estimate"></span>
+</p>
+<div id="grid"></div>
+<script type="module">
+import { YelkenPlayer } from './player.js';
+const $ = (id) => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+$('url').value = params.get('url') || `${location.origin}/whep/${params.get('channel') || 'demo'}`
+  + (params.get('token') ? `?token=${params.get('token')}` : '');
+
+const SLOTS = 6, NAMES = ['low', 'mid', 'high'];
+const streams = {};          // mid -> MediaStreamTrack
+const cells = [];
+let player;
+
+for (let i = 0; i < SLOTS; i++) {
+  const cell = document.createElement('div');
+  cell.className = 'slot empty';
+  cell.innerHTML = `<video autoplay playsinline muted></video>
+    <div class="bar"><span class="name">slot ${i}</span><span class="layer"></span>
+    ${[-1, 0, 1, 2].map((l) => `<button data-max="${l}">${l < 0 ? 'off' : NAMES[l]}</button>`).join('')}</div>`;
+  cell.querySelectorAll('button').forEach((b) => (b.onclick = () => player?.setMaxLayer(i, Number(b.dataset.max))));
+  cell.querySelector('video').onclick = (e) => (e.target.muted = !e.target.muted);
+  $('grid').append(cell);
+  cells.push(cell);
+}
+
+function render(slots) {
+  for (const s of slots) {
+    const cell = cells[s.slot];
+    if (!cell) continue;
+    cell.classList.toggle('empty', !s.publisher);
+    cell.querySelector('.name').textContent = s.publisher || `slot ${s.slot}`;
+    cell.querySelector('.layer').textContent = s.layer >= 0 ? `showing ${NAMES[s.layer]}` : '';
+    cell.querySelectorAll('button').forEach((b) => b.classList.toggle('on', Number(b.dataset.max) === s.max));
+    const video = cell.querySelector('video');
+    const tracks = [streams[s.audioMid], streams[s.videoMid]].filter(Boolean);
+    const current = video.srcObject?.getTracks() || [];
+    if (tracks.length !== current.length || tracks.some((t, k) => t !== current[k])) {
+      video.srcObject = new MediaStream(tracks);
+    }
+  }
+}
+
+let last = [];
+$('go').onclick = () => {
+  player?.stop();
+  player = new YelkenPlayer({
+    url: $('url').value, slots: SLOTS,
+    onStatus: (s) => ($('status').textContent = s),
+    onTrack: (mid, track) => { streams[mid] = track; render(last); },
+    onSlots: (slots, estimate) => {
+      last = slots; render(slots);
+      $('estimate').textContent = estimate ? `· edge estimates ${(estimate / 1e6).toFixed(1)} Mbit/s` : '';
+    },
+  });
+  player.start();
+};
+$('stop').onclick = () => player?.stop();
+</script>
