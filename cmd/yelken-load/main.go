@@ -18,7 +18,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/pion/rtp"
@@ -26,6 +25,7 @@ import (
 
 	"yelken/internal/media"
 	"yelken/internal/synth"
+	"yelken/internal/sysinfo"
 )
 
 // window collects what viewers received during one measurement period.
@@ -223,11 +223,7 @@ func fetchStats(url string) (nodeStats, error) {
 	return s, json.NewDecoder(res.Body).Decode(&s)
 }
 
-func cpuSeconds() float64 {
-	var ru syscall.Rusage
-	syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
-	return time.Duration(ru.Utime.Nano() + ru.Stime.Nano()).Seconds()
-}
+func cpuSeconds() float64 { return sysinfo.CPUSeconds() }
 
 func percentiles(w *window) (p50, p99, pmax int) {
 	var total uint64

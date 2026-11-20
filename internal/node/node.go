@@ -16,7 +16,6 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"yelken/internal/auth"
@@ -27,6 +26,7 @@ import (
 	"yelken/internal/registry"
 	"yelken/internal/relay"
 	"yelken/internal/rtc"
+	"yelken/internal/sysinfo"
 )
 
 type Config struct {
@@ -755,10 +755,7 @@ func (n *Node) Stats() Stats {
 		}
 	}
 	n.mu.Unlock()
-	var ru syscall.Rusage
-	if syscall.Getrusage(syscall.RUSAGE_SELF, &ru) == nil {
-		s.CPUSeconds = time.Duration(ru.Utime.Nano() + ru.Stime.Nano()).Seconds()
-	}
+	s.CPUSeconds = sysinfo.CPUSeconds()
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
 	s.HeapMB = float64(mem.HeapAlloc) / (1 << 20)

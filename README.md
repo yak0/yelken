@@ -94,8 +94,11 @@ nodes from pulling from each other.
 a fixed number of *slots*, each an audio and a video stream. Publishers are
 bound to slots as they come and go, so the SDP never changes; WHEP cannot
 renegotiate. A data channel tells the client who is in which slot and lets it
-cap or pause a slot's video. Clients that open only one audio and one video
-section, like a stock WHEP player, get the first publisher.
+cap or pause a slot's video. A publisher normally goes in the slot matching
+its position in the channel, which is the same for every viewer and does not
+move. A viewer with fewer slots than the channel has positions in use, such
+as a stock WHEP player with one audio and one video section, is given
+whoever fits in the slots it has rather than nothing.
 
 Each outgoing stream forwards one simulcast layer and rewrites sequence
 numbers and timestamps, so the viewer sees one continuous stream across layer
@@ -337,6 +340,8 @@ front of them. `Dockerfile` builds a small image with both binaries.
 - an unnamed publisher reconnecting and a one-slot viewer seeing it again
 - a client-chosen name marked so it cannot pass for a token's name
 - admin endpoints refusing everything on a node with no admin token
+- a one-slot viewer shown a publisher that sits in the channel's second
+  position
 - streams of 140,000 packets, through two wraps of the 16-bit sequence
   number, for audio, simulcast and scalable video, with NACKs answered
   throughout

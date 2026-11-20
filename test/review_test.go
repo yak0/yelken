@@ -157,3 +157,41 @@ func TestUnboundNamesAreMarked(t *testing.T) {
 		t.Errorf("a token carrying a reserved name: %v, want status 403", err)
 	}
 }
+
+// A named publisher leaves and a differently named one arrives while the
+// first one's place in the channel is still being kept for it, so the
+// newcomer sits in the channel's second position. A viewer with one slot
+// must still be shown it.
+func TestOneSlotViewerSeesWhoeverIsThere(t *testing.T) {
+	c := newCluster(t)
+	n := c.start("node-1", true, true)
+	old, err := synth.StartPublisher(clientAPI(), n.URL()+"/whip/solo?publisher=old", []int{0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 3*time.Second, "the first publisher's media", func() bool {
+		for _, ch := range n.Stats().Channels {
+			if ch.Name == "solo" && len(ch.Tracks) == 2 {
+				return true
+			}
+		}
+		return false
+	})
+	old.Close()
+	eventually(t, 3*time.Second, "the first publisher to leave", func() bool { return n.Publishers() == 0 })
+	c.publish("solo", "new", 1)
+
+	v := c.watch("solo", 1)
+	eventually(t, 5*time.Second, "the newcomer in the viewer's only slot", func() bool {
+		count, _, _ := v.video("new").snapshot(0)
+		s, ok := v.slot("new")
+		return ok && s.Slot == 0 && count > 10
+	})
+	// A viewer with room for both positions still gets the newcomer where
+	// the channel has it.
+	wide := c.watch("solo", 2)
+	eventually(t, 5*time.Second, "the newcomer in its channel position for a wider viewer", func() bool {
+		s, ok := wide.slot("new")
+		return ok && s.Slot == 1
+	})
+}
