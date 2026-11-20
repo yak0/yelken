@@ -223,15 +223,17 @@ func tokenCommand(args []string) {
 	channel := fs.String("channel", "", "channel the token is for, or * for any")
 	publish := fs.Bool("publish", false, "allow publishing")
 	view := fs.Bool("view", false, "allow watching")
-	name := fs.String("name", "", "publisher name to bind the token to")
+	name := fs.String("name", "", "who the token is for; a publisher appears to viewers under this name")
 	ttl := fs.Duration("ttl", time.Hour, "how long the token is valid")
 	fs.Parse(args)
 	if *secret == "" || *channel == "" || (!*publish && !*view) {
 		fmt.Fprintln(os.Stderr, "usage: yelken token -auth-secret S -channel NAME (-publish | -view) [-name N] [-ttl 1h]")
 		os.Exit(2)
 	}
+	now := time.Now()
 	fmt.Println(auth.Sign([]byte(*secret), auth.Claims{
-		Channel: *channel, Publish: *publish, View: *view, Name: *name, Expires: time.Now().Add(*ttl).Unix(),
+		Channel: *channel, Publish: *publish, View: *view, Name: *name,
+		IssuedAt: now.Unix(), Expires: now.Add(*ttl).Unix(),
 	}))
 }
 

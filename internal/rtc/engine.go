@@ -107,20 +107,20 @@ func New(cfg Config) (*Engine, error) {
 	if sockets == 0 {
 		sockets = runtime.GOMAXPROCS(0)
 	}
-	conn, err := listenMulti("udp4", cfg.BindIP, cfg.UDPPort, sockets, runtime.GOOS == "linux" && !cfg.NoBatchSends)
+	batched := runtime.GOOS == "linux" && !cfg.NoBatchSends
+	conn, err := listenMulti("udp4", cfg.BindIP, cfg.UDPPort, sockets, batched)
 	if err != nil {
 		return nil, err
 	}
 	port := conn.LocalAddr().(*net.UDPAddr).Port
-	// IPv6 gets its own sockets on the same port number. They are not
-	// batched yet: IPv6 viewers cost a system call per packet.
+	// IPv6 gets its own sockets on the same port number.
 	var conn6 *multiConn
 	if cfg.IPv6 {
 		bind6 := "::"
 		if ip := net.ParseIP(cfg.BindIP); ip != nil && ip.IsLoopback() {
 			bind6 = "::1"
 		}
-		if conn6, err = listenMulti("udp6", bind6, port, sockets, false); err != nil {
+		if conn6, err = listenMulti("udp6", bind6, port, sockets, batched); err != nil {
 			conn.Close()
 			return nil, fmt.Errorf("rtc: IPv6: %w", err)
 		}

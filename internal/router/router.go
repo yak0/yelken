@@ -57,8 +57,14 @@ func (rt *Router) Handler() http.Handler {
 	})
 	// What an application shows next to a stream: is it live, and how many
 	// are watching, added up across every node carrying it.
-	mux.HandleFunc("GET /channels/{channel}", func(w http.ResponseWriter, r *http.Request) {
+	// A page on another origin that sends a token is asked by its browser to
+	// check first, with an OPTIONS request, so the route takes every method.
+	mux.HandleFunc("/channels/{channel}", func(w http.ResponseWriter, r *http.Request) {
 		if httpx.CORS(w, r) {
+			return
+		}
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
 		if t := rt.AdminToken; t != "" && subtle.ConstantTimeCompare([]byte(auth.FromRequest(r)), []byte(t)) != 1 {

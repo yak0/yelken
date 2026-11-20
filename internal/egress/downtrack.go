@@ -370,7 +370,9 @@ func (d *Downtrack) svcPacket(p *media.Packet) {
 		d.srcRing = [srcRingSize]srcEntry{}
 	} else {
 		for g := d.high + 1; g != seq; g++ {
-			d.srcRing[g%srcRingSize] = srcEntry{seq: g, off: d.seqOff, state: srcReserved, limit: int8(d.cur), rising: d.rising}
+			// "Rising" here means what endsPicture means by it: still below
+			// the layer being climbed to, so more of the picture follows.
+			d.srcRing[g%srcRingSize] = srcEntry{seq: g, off: d.seqOff, state: srcReserved, limit: int8(d.cur), rising: d.rising && d.cur != d.target}
 		}
 	}
 	d.high = seq

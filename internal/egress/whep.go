@@ -92,6 +92,20 @@ func (e *Egress) Kick(channel string) int {
 	return n
 }
 
+// KickRevoked disconnects the channel's viewers whose tokens were issued at
+// or before a moment, or only those issued to one name, and returns how
+// many there were.
+func (e *Egress) KickRevoked(channel, name string, before int64) int {
+	n := 0
+	for _, v := range e.snapshot() {
+		if v.ch.Name == channel && v.issued <= before && (name == "" || v.bound == name) {
+			v.Close()
+			n++
+		}
+	}
+	return n
+}
+
 // AskReconnect tells every viewer to reconnect through the router. It is how
 // a node empties itself before maintenance without dropping anyone abruptly.
 func (e *Egress) AskReconnect() {
@@ -118,6 +132,8 @@ type slot struct {
 type Viewer struct {
 	e         *Egress
 	id        string
+	bound     string // the name in its token, if any
+	issued    int64  // when its token was issued, unix seconds
 	ch        *hub.Channel
 	pc        *webrtc.PeerConnection
 	worker    int
@@ -149,7 +165,8 @@ func (e *Egress) HandlePost(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid channel name", http.StatusBadRequest)
 		return
 	}
-	if _, status, err := e.o.Guard.Check(r, r.PathValue("channel"), false); err != nil {
+	claims, status, err := e.o.Guard.Check(r, r.PathValue("channel"), false)
+	if err != nil {
 		http.Error(w, err.Error(), status)
 		return
 	}
@@ -184,6 +201,7 @@ func (e *Egress) HandlePost(w http.ResponseWriter, r *http.Request) {
 		slots:  make([]slot, max(audio, video)),
 		owners: make([]string, max(audio, video)), positions: make([]int, max(audio, video)),
 		notify: make(chan struct{}, 1), stop: make(chan struct{}),
+		bound: claims.Name, issued: claims.IssuedAt,
 	}
 	senders := map[*webrtc.RTPSender]*Downtrack{}
 	add := func(kind hub.Kind, cap webrtc.RTPCodecCapability, i int) (*Downtrack, error) {
@@ -339,10 +357,13 @@ func (v *Viewer) downtrack(kind hub.Kind, idx int) *Downtrack {
 // because the first is being kept for someone who has just left. Rather than
 // show such a viewer nothing, a publisher without a slot of its own is put,
 // as a guest, in any slot the viewer has free. A guest gives the slot up the
-// moment the publisher it belongs to arrives, and a publisher that could not
-// be placed at all waits and is offered the next slot to come free. The
-// result is that viewers with the same number of slots show the same
-// publishers, whenever they joined.
+// moment the publisher it belongs to arrives. When there is no slot free,
+// guests are whoever comes first in the channel's order: an arrival that is
+// earlier in that order than a seated guest takes the place of the last of
+// them, and the rest wait and are offered the next slot to come free, again
+// in channel order. The result is that viewers with the same number of slots
+// show the same publishers, whenever they joined and whatever happened
+// while they watched, though a guest may be in a different slot on each.
 //
 // TrackAdded and TrackRemoved are called one at a time with the channel
 // locked, so this state needs no lock of its own beyond ownMu, which lets
@@ -354,8 +375,8 @@ type waitingTrack struct {
 }
 
 // place returns the slot for a publisher whose channel position is idx, or
-// -1 if the viewer has no room. If the publisher's own slot is held by a
-// guest, the guest's tracks are returned so the caller can move them.
+// -1 if the viewer has no room. If the slot it is given is held by a guest,
+// the guest's tracks are returned so the caller can move them.
 func (v *Viewer) place(publisher string, idx int) (slot int, evicted []*hub.Track, guestIdx int) {
 	v.ownMu.Lock()
 	defer v.ownMu.Unlock()
@@ -369,16 +390,7 @@ func (v *Viewer) place(publisher string, idx int) (slot int, evicted []*hub.Trac
 	case own && v.owners[idx] == "":
 		slot = idx
 	case own && v.positions[idx] != idx:
-		// Its own slot, with a guest in it.
-		slot, guestIdx = idx, v.positions[idx]
-		for _, d := range []*Downtrack{v.slots[idx].audio, v.slots[idx].video} {
-			if d == nil {
-				continue
-			}
-			if t, _, _, _ := d.State(); t != nil {
-				evicted = append(evicted, t)
-			}
-		}
+		slot = idx // its own slot, with a guest in it
 	default:
 		slot = -1
 		for j, name := range v.owners {
@@ -387,10 +399,32 @@ func (v *Viewer) place(publisher string, idx int) (slot int, evicted []*hub.Trac
 				break
 			}
 		}
+		if slot >= 0 {
+			break
+		}
+		// Full. The guest that comes last in the channel's order makes
+		// way, if this publisher comes before it.
+		for j := range v.owners {
+			if v.positions[j] != j && v.positions[j] > idx && (slot < 0 || v.positions[j] > v.positions[slot]) {
+				slot = j
+			}
+		}
 	}
-	if slot >= 0 {
-		v.owners[slot], v.positions[slot] = publisher, idx
+	if slot < 0 {
+		return -1, nil, 0
 	}
+	if v.owners[slot] != "" {
+		guestIdx = v.positions[slot]
+		for _, d := range []*Downtrack{v.slots[slot].audio, v.slots[slot].video} {
+			if d == nil {
+				continue
+			}
+			if t, _, _, _ := d.State(); t != nil {
+				evicted = append(evicted, t)
+			}
+		}
+	}
+	v.owners[slot], v.positions[slot] = publisher, idx
 	return slot, evicted, guestIdx
 }
 

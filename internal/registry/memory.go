@@ -14,7 +14,13 @@ type Memory struct {
 	mu       sync.Mutex
 	nodes    map[string]memNode
 	channels map[string]memClaim
+	revoked  map[string]memRevocation
 	down     bool
+}
+
+type memRevocation struct {
+	before  int64
+	expires time.Time
 }
 
 type memNode struct {
@@ -28,7 +34,7 @@ type memClaim struct {
 }
 
 func NewMemory() *Memory {
-	return &Memory{nodes: map[string]memNode{}, channels: map[string]memClaim{}}
+	return &Memory{nodes: map[string]memNode{}, channels: map[string]memClaim{}, revoked: map[string]memRevocation{}}
 }
 
 // SetDown makes every call fail, to simulate a registry outage in tests.
@@ -130,4 +136,40 @@ func (m *Memory) ReleaseChannel(_ context.Context, channel, nodeID string) error
 		delete(m.channels, channel)
 	}
 	return nil
+}
+
+func (m *Memory) Revoke(_ context.Context, scope string, before time.Time, ttl time.Duration) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.down {
+		return errDown
+	}
+	now := time.Now()
+	rec := memRevocation{before.Unix(), now.Add(ttl)}
+	if cur, ok := m.revoked[scope]; ok && now.Before(cur.expires) {
+		rec.before = max(rec.before, cur.before)
+		if cur.expires.After(rec.expires) {
+			rec.expires = cur.expires
+		}
+	}
+	m.revoked[scope] = rec
+	return nil
+}
+
+func (m *Memory) Revocations(context.Context) (map[string]int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.down {
+		return nil, errDown
+	}
+	now := time.Now()
+	out := map[string]int64{}
+	for scope, rec := range m.revoked {
+		if now.Before(rec.expires) {
+			out[scope] = rec.before
+		} else {
+			delete(m.revoked, scope)
+		}
+	}
+	return out, nil
 }

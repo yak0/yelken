@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -16,6 +18,7 @@ import (
 type Redis struct {
 	c      redis.UniversalClient
 	prefix string
+	now    func() time.Time // the clock revocations expire by; tests replace it
 }
 
 // NewRedis connects using a redis:// URL.
@@ -34,7 +37,7 @@ func NewRedis(url string) (*Redis, error) {
 
 // NewRedisClient wraps an existing client.
 func NewRedisClient(c redis.UniversalClient) *Redis {
-	return &Redis{c: c, prefix: "yelken:"}
+	return &Redis{c: c, prefix: "yelken:", now: time.Now}
 }
 
 func (r *Redis) nodeKey(id string) string      { return r.prefix + "node:" + id }
@@ -136,4 +139,50 @@ func (r *Redis) ChannelOwner(ctx context.Context, channel string) (string, bool,
 
 func (r *Redis) ReleaseChannel(ctx context.Context, channel, nodeID string) error {
 	return releaseScript.Run(ctx, r.c, []string{r.chanKey(channel)}, nodeID).Err()
+}
+
+// Revocations live in one hash, a field per scope holding "moment:expiry"
+// (unix seconds, then unix milliseconds), so that listing them is a single
+// call however many there are. Redis cannot expire a field of a hash on every version in use, so the
+// expiry is in the value: readers skip what has lapsed and the next write
+// clears it out.
+var revokeScript = redis.NewScript(`
+local now = tonumber(ARGV[4])
+local all = redis.call('HGETALL', KEYS[1])
+local before, expires = tonumber(ARGV[2]), tonumber(ARGV[3])
+for i = 1, #all, 2 do
+  local b, e = string.match(all[i + 1], '^(%d+):(%d+)$')
+  if not e or tonumber(e) <= now then
+    redis.call('HDEL', KEYS[1], all[i])
+  elseif all[i] == ARGV[1] then
+    before = math.max(before, tonumber(b))
+    expires = math.max(expires, tonumber(e))
+  end
+end
+redis.call('HSET', KEYS[1], ARGV[1], string.format('%d:%d', before, expires))
+return 1
+`)
+
+func (r *Redis) Revoke(ctx context.Context, scope string, before time.Time, ttl time.Duration) error {
+	now := r.now()
+	return revokeScript.Run(ctx, r.c, []string{r.prefix + "revoked"},
+		scope, before.Unix(), now.Add(ttl).UnixMilli(), now.UnixMilli()).Err()
+}
+
+func (r *Redis) Revocations(ctx context.Context) (map[string]int64, error) {
+	all, err := r.c.HGetAll(ctx, r.prefix+"revoked").Result()
+	if err != nil {
+		return nil, err
+	}
+	now := r.now().UnixMilli()
+	out := make(map[string]int64, len(all))
+	for scope, v := range all {
+		b, e, ok := strings.Cut(v, ":")
+		before, err1 := strconv.ParseInt(b, 10, 64)
+		expires, err2 := strconv.ParseInt(e, 10, 64)
+		if ok && err1 == nil && err2 == nil && expires > now {
+			out[scope] = before
+		}
+	}
+	return out, nil
 }

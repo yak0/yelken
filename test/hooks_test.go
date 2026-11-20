@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"yelken/internal/hooks"
 	"yelken/internal/node"
 	"yelken/internal/router"
+	"yelken/internal/synth"
 )
 
 // An application's backend is told, in order and with a signature it can
@@ -68,6 +70,100 @@ func TestWebhooks(t *testing.T) {
 	}
 }
 
+// Publishers come, go, replace themselves under the same name and fail to
+// join, all at once. Whatever order that happens in, the receiver must be
+// able to keep a correct picture from the events alone: a channel starts
+// before anyone joins it and ends only when everyone has left, starts and
+// ends alternate, nobody leaves who did not join, and when it is all over
+// the channel has ended.
+func TestWebhooksStayPairedUnderChurn(t *testing.T) {
+	var mu sync.Mutex
+	var got []hooks.Event
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var e hooks.Event
+		json.NewDecoder(r.Body).Decode(&e)
+		mu.Lock()
+		got = append(got, e)
+		mu.Unlock()
+	}))
+	defer receiver.Close()
+
+	c := newCluster(t)
+	n := c.start("origin-1", true, true, func(cfg *node.Config) { cfg.WebhookURL = receiver.URL })
+
+	var wg sync.WaitGroup
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 8; i++ {
+				// Three names among four workers, so some arrivals replace
+				// a session that is still there.
+				name := []string{"alice", "bob", "carol"}[rand.IntN(3)]
+				if rand.IntN(4) == 0 {
+					// A join that fails after its place was held.
+					do(t, http.MethodPost, n.URL()+"/whip/busy?publisher="+name, "", []byte("not an offer"))
+					continue
+				}
+				p, err := synth.StartPublisher(clientAPI(), n.URL()+"/whip/busy?publisher="+name, []int{0})
+				if err != nil {
+					t.Errorf("publisher: %v", err)
+					return
+				}
+				time.Sleep(time.Duration(rand.IntN(30)) * time.Millisecond)
+				p.Close()
+			}
+		}()
+	}
+	wg.Wait()
+	eventually(t, 5*time.Second, "every publisher to be gone", func() bool { return n.Stats().Publishers == 0 })
+	// Events are delivered one at a time; wait until no more arrive.
+	count := func() int { mu.Lock(); defer mu.Unlock(); return len(got) }
+	for last := -1; last != count(); time.Sleep(300 * time.Millisecond) {
+		last = count()
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	live, present, joins := false, map[string]bool{}, 0
+	for i, e := range got {
+		bad := ""
+		switch e.Type {
+		case hooks.ChannelStarted:
+			if live {
+				bad = "the channel was already live"
+			}
+			live = true
+		case hooks.ChannelEnded:
+			if !live || len(present) != 0 {
+				bad = "the channel was not live, or still had publishers"
+			}
+			live = false
+		case hooks.PublisherJoined:
+			if !live || present[e.Publisher] {
+				bad = "the channel was not live, or the publisher was already there"
+			}
+			present[e.Publisher] = true
+			joins++
+		case hooks.PublisherLeft:
+			if !present[e.Publisher] {
+				bad = "the publisher had not joined"
+			}
+			delete(present, e.Publisher)
+		}
+		if bad != "" {
+			t.Fatalf("event %d of %d, %s %s: %s", i, len(got), e.Type, e.Publisher, bad)
+		}
+	}
+	if live || len(present) != 0 {
+		t.Errorf("after everyone left, the events leave the channel live=%v with %d publishers", live, len(present))
+	}
+	if joins < 10 {
+		t.Errorf("only %d joins were reported; the test did not exercise much", joins)
+	}
+	t.Logf("%d events, %d joins", len(got), joins)
+}
+
 // The router answers the question an application puts next to a stream: is
 // it live, and how many are watching, across every node.
 func TestChannelInfo(t *testing.T) {
@@ -102,5 +198,12 @@ func TestChannelInfo(t *testing.T) {
 	})
 	if status, _ := do(t, http.MethodGet, c.router.URL+"/channels/bad%20name", "", nil); status != http.StatusBadRequest {
 		t.Errorf("an invalid channel name: status %d, want 400", status)
+	}
+	// A browser page on another origin asks before sending a token.
+	if status, _ := do(t, http.MethodOptions, c.router.URL+"/channels/show", "", nil); status != http.StatusNoContent {
+		t.Errorf("preflight: status %d, want 204", status)
+	}
+	if status, _ := do(t, http.MethodPost, c.router.URL+"/channels/show", "", nil); status != http.StatusMethodNotAllowed {
+		t.Errorf("POST: status %d, want 405", status)
 	}
 }

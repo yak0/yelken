@@ -21,8 +21,12 @@ type Claims struct {
 	Channel string `json:"channel"`           // a channel name, or "*" for any
 	Publish bool   `json:"publish,omitempty"` // may publish
 	View    bool   `json:"view,omitempty"`    // may watch
-	Name    string `json:"name,omitempty"`    // publisher identity; overrides what the client asks for
+	Name    string `json:"name,omitempty"`    // who it was issued to; for a publisher, the name viewers see
 	Expires int64  `json:"exp"`               // unix seconds
+	// IssuedAt is when the token was made, in unix seconds. Revoking a
+	// channel's tokens cancels those issued up to that moment, and a token
+	// that does not say when it was issued counts as older than any.
+	IssuedAt int64 `json:"iat,omitempty"`
 }
 
 var (
@@ -30,6 +34,7 @@ var (
 	ErrInvalid   = errors.New("auth: invalid token")
 	ErrExpired   = errors.New("auth: token expired")
 	ErrForbidden = errors.New("auth: token does not allow this")
+	ErrRevoked   = errors.New("auth: token revoked")
 )
 
 // Strict decoding refuses a base64 string whose unused trailing bits are not
@@ -99,6 +104,9 @@ func FromRequest(r *http.Request) string {
 // everything, which is how a node runs when authentication is not set up.
 type Guard struct {
 	Secret []byte
+	// Revoked, if set, reports whether tokens issued at that moment to that
+	// name for that channel have been withdrawn.
+	Revoked func(channel, name string, issuedAt int64) bool
 }
 
 // Check decides whether a request may publish to or watch a channel. On
@@ -117,6 +125,9 @@ func (g Guard) Check(r *http.Request, channel string, publish bool) (Claims, int
 	}
 	if (c.Channel != "*" && c.Channel != channel) || (publish && !c.Publish) || (!publish && !c.View) {
 		return c, http.StatusForbidden, ErrForbidden
+	}
+	if g.Revoked != nil && g.Revoked(channel, c.Name, c.IssuedAt) {
+		return c, http.StatusUnauthorized, ErrRevoked
 	}
 	return c, 0, nil
 }

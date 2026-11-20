@@ -2,6 +2,8 @@ package registry
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -16,7 +18,25 @@ func TestRegistries(t *testing.T) {
 	})
 	t.Run("redis", func(t *testing.T) {
 		mr := miniredis.RunT(t)
-		suite(t, NewRedisClient(redis.NewClient(&redis.Options{Addr: mr.Addr()})), mr.FastForward)
+		r := NewRedisClient(redis.NewClient(&redis.Options{Addr: mr.Addr()}))
+		var ahead time.Duration
+		r.now = func() time.Time { return time.Now().Add(ahead) }
+		suite(t, r, func(d time.Duration) { mr.FastForward(d); ahead += d })
+	})
+	// Against a real Redis when one is offered, since the in-process fake
+	// runs the scripts in an interpreter of its own:
+	// YELKEN_TEST_REDIS=redis://localhost:6379/15 go test ./internal/registry/
+	t.Run("real redis", func(t *testing.T) {
+		url := os.Getenv("YELKEN_TEST_REDIS")
+		if url == "" {
+			t.Skip("YELKEN_TEST_REDIS is not set")
+		}
+		r, err := NewRedis(url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.prefix = fmt.Sprintf("yelken-test-%d:", time.Now().UnixNano())
+		suite(t, r, func(d time.Duration) { time.Sleep(d) })
 	})
 }
 
@@ -76,5 +96,36 @@ func suite(t *testing.T, r Registry, advance func(time.Duration)) {
 	r.ReleaseChannel(ctx, "ch", "b")
 	if _, ok, _ := r.ChannelOwner(ctx, "ch"); ok {
 		t.Error("owner's release did not clear the claim")
+	}
+
+	// Revocations are listed until they lapse, a later moment replaces an
+	// earlier one and not the reverse, and a lapsed one is forgotten
+	// without disturbing the rest.
+	if revs, err := r.Revocations(ctx); err != nil || len(revs) != 0 {
+		t.Fatalf("Revocations on an empty registry = %v, %v", revs, err)
+	}
+	at := time.Unix(1_800_000_000, 0)
+	if err := r.Revoke(ctx, "show", at, ttl); err != nil {
+		t.Fatal(err)
+	}
+	r.Revoke(ctx, "show/alice", at.Add(5*time.Second), 10*ttl)
+	r.Revoke(ctx, "show", at.Add(-time.Minute), ttl) // earlier: must not move it back
+	revs, err := r.Revocations(ctx)
+	if err != nil || len(revs) != 2 || revs["show"] != at.Unix() || revs["show/alice"] != at.Unix()+5 {
+		t.Errorf("Revocations = %v, %v", revs, err)
+	}
+	r.Revoke(ctx, "show", at.Add(time.Minute), ttl)
+	if revs, _ := r.Revocations(ctx); revs["show"] != at.Unix()+60 {
+		t.Errorf("a later revocation did not replace the earlier: %v", revs)
+	}
+	advance(ttl + 50*time.Millisecond)
+	if revs, _ := r.Revocations(ctx); len(revs) != 1 || revs["show/alice"] != at.Unix()+5 {
+		t.Errorf("after the short one lapsed: %v", revs)
+	}
+	// Writing clears out what has lapsed, and a lapsed record does not
+	// hold a new one to its old moment.
+	r.Revoke(ctx, "show", at, ttl)
+	if revs, _ := r.Revocations(ctx); len(revs) != 2 || revs["show"] != at.Unix() {
+		t.Errorf("a new revocation after the old one lapsed: %v", revs)
 	}
 }

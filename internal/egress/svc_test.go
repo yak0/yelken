@@ -198,3 +198,38 @@ func TestSVCLatePacketKeepsItsEndOfPictureMark(t *testing.T) {
 		t.Errorf("late end of a picture after a down-switch\n  sent %q\n  want %q", got, want)
 	}
 }
+
+// The same for a climb. A viewer moves from layer 0 to layer 1 inside a
+// keyframe, and the last packet of layer 1 turns up after the next picture
+// has begun. Layer 1 was the top of what the viewer was getting by then, so
+// that packet closed the picture and must say so, exactly as it would have
+// in order.
+func TestSVCLateEndOfPictureAfterClimb(t *testing.T) {
+	want := ""
+	for _, late := range []bool{false, true} {
+		r := newSVCRig(t)
+		r.d.SetLimit(0)
+		r.deliver(r.picture(false)...)
+		r.deliver(r.picture(true)...)
+		r.take()
+		r.d.SetLimit(1)
+		r.d.Tick(r.arrival)
+		p := r.picture(true)
+		if !late {
+			r.deliver(p...)
+			want = r.take()
+			if !strings.HasSuffix(want, "+mark") {
+				t.Fatalf("in order, the climb picture ends unmarked: %q", want)
+			}
+			continue
+		}
+		r.deliver(p[0], p[1], p[2], p[4], p[5])
+		r.deliver(r.picture(false)...)
+		r.deliver(p[3])
+		// Numbered from the picture's first packet, as in the ordered run.
+		got, last := r.take(), want[strings.LastIndex(want, " ")+1:]
+		if !strings.HasSuffix(got, " "+last) {
+			t.Errorf("late end of the climb picture\n  sent %q\n  in order its last packet was %q", got, last)
+		}
+	}
+}

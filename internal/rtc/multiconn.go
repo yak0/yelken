@@ -55,7 +55,7 @@ func listenMulti(network, ip string, port, count int, batched bool) (*multiConn,
 		sock.SetWriteBuffer(8 << 20)
 		m.socks = append(m.socks, sock)
 		if batched {
-			m.batch = append(m.batch, newBatcher(sock))
+			m.batch = append(m.batch, newBatcher(sock, network == "udp6"))
 		}
 		port = sock.LocalAddr().(*net.UDPAddr).Port // the rest join whatever port the first got
 	}

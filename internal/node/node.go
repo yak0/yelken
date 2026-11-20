@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -126,6 +127,13 @@ type Node struct {
 	mu      sync.Mutex
 	pullers map[*hub.Channel]*puller
 	stopped bool
+
+	revMu   sync.RWMutex
+	revoked map[string]int64 // scope to moment; see registry.Revoke
+	// revSync is held across fetching or writing revocations and taking
+	// them in, so that a list fetched before a revocation was made here
+	// cannot be applied after it and undo it.
+	revSync sync.Mutex
 }
 
 type puller struct {
@@ -221,7 +229,7 @@ func Start(cfg Config) (*Node, error) {
 			cfg.Registry.ReleaseChannel(ctx, channel, cfg.ID)
 		},
 		Draining: n.draining.Load,
-		Guard:    auth.Guard{Secret: []byte(cfg.AuthSecret)},
+		Guard:    auth.Guard{Secret: []byte(cfg.AuthSecret), Revoked: n.isRevoked},
 		Events:   n.hooks.Send,
 
 		MaxPublishers: cfg.MaxPublishers,
@@ -229,8 +237,11 @@ func Start(cfg Config) (*Node, error) {
 	n.egress = egress.New(egress.Options{
 		Hub: n.hub, Engine: engine, PublicURL: cfg.PublicURL,
 		Slots: cfg.Slots, MaxViewers: cfg.MaxViewers, Draining: n.draining.Load,
-		Guard: auth.Guard{Secret: []byte(cfg.AuthSecret)},
+		Guard: auth.Guard{Secret: []byte(cfg.AuthSecret), Revoked: n.isRevoked},
 	})
+	// Before the first request is answered, so that a node which has just
+	// started does not honour a token the rest of the cluster refuses.
+	n.syncRevocations()
 
 	n.http = httpx.Server(n.routes())
 	if secure {
@@ -325,9 +336,8 @@ func (n *Node) routes() http.Handler {
 		w.WriteHeader(http.StatusAccepted)
 	}))
 	// Kick ends sessions on this node: a channel's viewers and publishers,
-	// or one publisher with ?publisher=. A token cannot be withdrawn once
-	// issued, so this is how someone is removed before theirs expires; issue
-	// short-lived tokens so that they cannot simply come back.
+	// or one publisher with ?publisher=. Whoever was kicked can come straight
+	// back with the same token; revoking is what keeps them out.
 	mux.HandleFunc("POST /admin/kick/{channel}", admin(func(w http.ResponseWriter, r *http.Request) {
 		channel, name := r.PathValue("channel"), r.URL.Query().Get("publisher")
 		kicked := n.ingest.Kick(channel, name)
@@ -336,10 +346,118 @@ func (n *Node) routes() http.Handler {
 		}
 		fmt.Fprintf(w, "%d\n", kicked)
 	}))
+	// Revoke withdraws the channel's tokens issued up to now, or only those
+	// issued to one name with ?name=, on every node: sessions using them
+	// end, here at once and elsewhere within a heartbeat, and the tokens
+	// are refused from then on. ?for= says how long to remember it, which
+	// should be at least as long as the longest-lived token (default 24h).
+	mux.HandleFunc("POST /admin/revoke/{channel}", admin(func(w http.ResponseWriter, r *http.Request) {
+		channel, name := r.PathValue("channel"), r.URL.Query().Get("name")
+		if !httpx.ValidName(channel) || (name != "" && !httpx.ValidName(name)) {
+			http.Error(w, "invalid channel or name", http.StatusBadRequest)
+			return
+		}
+		if n.cfg.AuthSecret == "" {
+			http.Error(w, "tokens are not in use on this node: start it with -auth-secret", http.StatusConflict)
+			return
+		}
+		keep := 24 * time.Hour
+		if s := r.URL.Query().Get("for"); s != "" {
+			d, err := time.ParseDuration(s)
+			if err != nil || d <= 0 {
+				http.Error(w, "for: not a duration such as 12h", http.StatusBadRequest)
+				return
+			}
+			keep = d
+		}
+		scope := channel
+		if name != "" {
+			scope += "/" + name
+		}
+		now := time.Now()
+		n.revSync.Lock()
+		defer n.revSync.Unlock()
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		err := n.cfg.Registry.Revoke(ctx, scope, now, keep)
+		cancel()
+		if err != nil {
+			// Refusing here alone would look done and leave every other
+			// node honouring the tokens.
+			http.Error(w, "registry unavailable; nothing was revoked", http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprintf(w, "%d\n", n.applyRevocations(map[string]int64{scope: now.Unix()}, false))
+	}))
 	if n.cfg.Static != nil {
 		mux.Handle("/", http.FileServerFS(n.cfg.Static))
 	}
 	return mux
+}
+
+// isRevoked reports whether a token issued at that moment, to that name, for
+// that channel, has been withdrawn.
+func (n *Node) isRevoked(channel, name string, issuedAt int64) bool {
+	n.revMu.RLock()
+	defer n.revMu.RUnlock()
+	if before, ok := n.revoked[channel]; ok && issuedAt <= before {
+		return true
+	}
+	if name == "" {
+		return false
+	}
+	before, ok := n.revoked[channel+"/"+name]
+	return ok && issuedAt <= before
+}
+
+// syncRevocations fetches the cluster's revocations and ends the sessions
+// that new ones apply to. If the registry cannot be reached the node keeps
+// refusing what it already knew to refuse.
+func (n *Node) syncRevocations() {
+	if n.cfg.AuthSecret == "" {
+		return
+	}
+	n.revSync.Lock()
+	defer n.revSync.Unlock()
+	ctx, cancel := context.WithTimeout(n.ctx, n.cfg.Heartbeat)
+	revs, err := n.cfg.Registry.Revocations(ctx)
+	cancel()
+	if err != nil {
+		return
+	}
+	n.applyRevocations(revs, true)
+}
+
+// applyRevocations takes in revocations, ends the sessions that any new or
+// later one applies to, and returns how many that was. If the set is the
+// registry's complete list, whatever is missing from it has lapsed and is
+// forgotten. Called with revSync held.
+func (n *Node) applyRevocations(revs map[string]int64, complete bool) (ended int) {
+	n.revMu.Lock()
+	fresh := map[string]int64{}
+	for scope, before := range revs {
+		if before > n.revoked[scope] {
+			fresh[scope] = before
+		}
+	}
+	if complete {
+		n.revoked = revs
+	} else {
+		if n.revoked == nil {
+			n.revoked = map[string]int64{}
+		}
+		for scope, before := range fresh {
+			n.revoked[scope] = before
+		}
+	}
+	n.revMu.Unlock()
+	for scope, before := range fresh {
+		channel, name, _ := strings.Cut(scope, "/")
+		ended += n.ingest.KickRevoked(channel, name, before) + n.egress.KickRevoked(channel, name, before)
+	}
+	if ended > 0 {
+		slog.Info("tokens revoked; sessions ended", "sessions", ended)
+	}
+	return ended
 }
 
 // claim tries to make this node the channel's origin. It returns the base
@@ -456,6 +574,7 @@ func (n *Node) heartbeat() {
 			return
 		case <-tick.C:
 			n.beat()
+			n.syncRevocations()
 			n.hub.Sweep(time.Minute)
 		}
 	}

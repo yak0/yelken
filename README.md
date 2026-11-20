@@ -99,10 +99,11 @@ its position in the channel, which is the same for every viewer and does not
 move. A viewer with fewer slots than the channel has positions in use, such
 as a stock WHEP player with one audio and one video section, is shown whoever
 fits rather than nothing: a publisher with no slot of its own is a guest in
-any slot that is free, gives it up when the publisher that slot belongs to
-arrives, and one that could not be placed at all gets the next slot to come
-free. Viewers with the same number of slots show the same publishers,
-whenever they joined.
+any slot that is free, and gives it up when the publisher that slot belongs
+to arrives. When a viewer is full, its guests are whoever comes first in the
+channel's order; the rest wait for a slot to come free. Viewers with the same
+number of slots therefore show the same publishers, whenever they joined and
+whatever happened while they watched.
 
 Each outgoing stream forwards one simulcast layer and rewrites sequence
 numbers and timestamps, so the viewer sees one continuous stream across layer
@@ -196,8 +197,11 @@ dropping tells the registry, so the router sends new viewers elsewhere.
 **Access is by token** (`internal/auth`). With `-auth-secret` set, publishing
 and watching need a JWT signed with that secret (HMAC-SHA256) that names the
 channel, says whether it allows publishing or viewing, and expires. Nodes
-check tokens themselves; there is no auth service. A token can carry the
-publisher's name, which then cannot be overridden by the client. Tokens go in
+check tokens themselves; there is no auth service. A token can carry a name
+(`name`): for a publisher it is the name viewers see, which the client then
+cannot override, and for anyone it is what lets that one person's tokens be
+withdrawn. It should also say when it was issued (`iat`), as the command
+below does. Tokens go in
 `Authorization: Bearer`, as WHIP and WHEP specify, or in `?token=`; the router
 moves a bearer token into the redirect URL because browsers drop that header
 on a cross-origin redirect. Your backend mints tokens with the same secret,
@@ -215,10 +219,20 @@ name. A publisher that gives no name at all gets a made-up one and, unlike a
 named one, does not have its slot kept for it when it leaves: it will come
 back under a different made-up name and should get the same place.
 
-**Removing someone.** A token cannot be withdrawn once issued, so issue
-short-lived ones. To end sessions now, `POST /admin/kick/<channel>` on a node
-disconnects that channel's viewers and publishers there, or one publisher
-with `?publisher=<name>`. The `/admin` endpoints work only on a node started
+**Removing someone.** `POST /admin/revoke/<channel>` on any node withdraws
+every token for that channel issued up to that moment, or with
+`?name=<name>` only those issued to that name. Sessions using them end, on
+that node at once and on every other within a heartbeat, and the tokens are
+refused from then on, also by nodes that start later. Tokens issued a second
+or more afterwards are unaffected, so the people who should stay are given
+new ones. A token with no `iat` counts as older than any revocation. The
+record is kept for a day unless `?for=<duration>` says otherwise; it needs
+to outlast the longest-lived token it is meant to stop. If the registry
+cannot be reached the request fails rather than taking effect on one node.
+
+`POST /admin/kick/<channel>` only disconnects: that channel's viewers and
+publishers on that one node, or one publisher with `?publisher=<name>`, who
+are free to come back. The `/admin` endpoints work only on a node started
 with `-admin-token`; without one they are off rather than open.
 
 **What a node refuses.** Channel and publisher names outside
@@ -230,17 +244,19 @@ within 4 KB and six seconds.
 
 **Viewers behind UDP-blocking networks** reach a node over TCP when it is
 started with `-rtc-tcp :443`. ICE prefers UDP, so everyone else is unaffected.
-`-rtc-ipv6` also serves media over IPv6, on the same port number; those
-sockets are not batched yet.
+`-rtc-ipv6` also serves media over IPv6, on the same port number, through
+sockets of its own that batch their sends the same way.
 
 **For the application around it.** The router's `GET /channels/<name>` says
 whether a channel is live, on which origin, and how many are watching across
 every node. A node started with `-webhook <url>` posts a JSON event there
 when a channel starts or ends and when a publisher joins or leaves, signed
 with `-webhook-secret` in the `X-Yelken-Signature` header (hex HMAC-SHA256 of
-the body). Events are delivered in order, off the media path, with a few
-retries, and are dropped rather than queued without limit if the receiver
-stays down.
+the body). Events are delivered in the order things happened, off the media
+path, with a few retries, and are dropped rather than queued without limit if
+the receiver stays down. A channel's start and end come in pairs, and every
+publisher that is reported leaving was reported joining, however many arrive,
+leave, reconnect and fail at once.
 
 **Metrics** are at `/metrics` in the Prometheus text format: viewers,
 publishers, channels, bytes and packets sent and resent, packets dropped by
@@ -337,6 +353,10 @@ front of them. `Dockerfile` builds a small image with both binaries.
 - HTTPS on the node
 - hostile requests: bad names, junk and oversized offers, wrong methods, a
   publisher over the cap, admin endpoints without the token, then the kick
+- tokens withdrawn for one name and for a whole channel: sessions ending on
+  the other nodes, the tokens refused there and on a node started later,
+  newer tokens and other channels untouched, and the request failing when
+  the registry is down
 - a hostile relay peer: no TLS, no proof, a megabyte before proving anything,
   silence; and 3000 junk datagrams at the media and relay ports during a
   stream, which goes on without a missing packet
@@ -366,14 +386,33 @@ front of them. `Dockerfile` builds a small image with both binaries.
 - viewers over IPv6, IPv4 viewers on a node that also serves IPv6, and a
   publisher that lists its layers highest first
 - a relay bound to the wildcard address, as in production
-- webhooks arriving in order with a valid signature, and the router's
-  channel summary adding viewers up across three nodes
+- webhooks arriving in order with a valid signature, and staying paired and
+  ordered while four clients join, leave, replace each other and fail at
+  once; the router's channel summary adding viewers up across three nodes
+- viewer slots against a random model: hundreds of histories of publishers
+  and viewers coming and going, with every viewer's placement checked after
+  each step and compared with a viewer joining at that moment
+- batched sends in both address families, and a viewer over IPv6 on Linux
+  through `sendmmsg`
+- thirty simultaneous joins costing the publisher no more than a few keyframe
+  requests
+- both registry implementations against one suite (Redis via an in-process
+  fake, and a real one when `YELKEN_TEST_REDIS` points at it), router
+  selection, the keyframe detector for VP8, H.264, VP9 and AV1
 
 Six fuzzers cover the RTP and VP9 parsers, the token verifier, the relay
 datagram handlers and the SDP readers. Fuzzing the token verifier found two
 ways one signed token could be spelled differently and still verify (loose
 base64 padding bits, and line breaks, which Go's decoder skips). Neither let
 anyone change what a token grants; both are closed.
+
+By hand, in Chrome against the demo cluster: publishing three simulcast
+layers, watching through an edge, switching between 320×180 and 1280×720, and
+the estimator running on Chrome's feedback and reaching the top layer in two
+seconds. Also Chrome publishing VP9 `L3T3_KEY`: the origin saw three spatial
+layers in the one stream, and the viewer's decoded size followed the layer it
+was sent (320×180, 640×360, 1280×720) with playback never stopping. Chrome
+has not been tried on a constrained link.
 
 ### What a review found
 
@@ -410,20 +449,19 @@ viewer receiving anything. The check is gone (the seal and the replay window
 are what make a datagram trustworthy) and a test now binds the relay the way
 production does.
 
+A fourth pass, over the newest code, found four more. A late packet that
+closed a picture went out without its end-of-picture mark if the viewer had
+just climbed a layer; webhook events could arrive out of order or unpaired
+when publishers came and went at the same moment (a channel reported started
+twice, or never reported ended); and two viewers with the same number of
+slots could end up showing different publishers after one of them watched a
+reconnect. The reviewer found the last by writing a random model of
+publishers and viewers and comparing each long-lived viewer with a fresh one:
+about six states in a hundred differed. That model is now a test, and none
+do.
+
 `.github/workflows/ci.yml` runs all of it. It has not been run, as the
 repository has no remote yet.
-- thirty simultaneous joins costing the publisher no more than a few keyframe
-  requests
-- both registry implementations against one suite (Redis via an in-process
-  fake), router selection, the keyframe detector for VP8, H.264, VP9 and AV1
-
-By hand, in Chrome against the demo cluster: publishing three simulcast
-layers, watching through an edge, switching between 320×180 and 1280×720, and
-the estimator running on Chrome's feedback and reaching the top layer in two
-seconds. Also Chrome publishing VP9 `L3T3_KEY`: the origin saw three spatial
-layers in the one stream, and the viewer's decoded size followed the layer it
-was sent (320×180, 640×360, 1280×720) with playback never stopping. Chrome
-has not been tried on a constrained link.
 
 ## Load
 
@@ -515,26 +553,24 @@ These are known gaps, roughly in the order they matter:
 - **More of SVC.** Only VP9 spatial layers are selected. Temporal layers are
   always forwarded whole, so frame rate is never traded for bitrate. AV1 SVC
   is not supported: it needs the dependency descriptor header extension
-  parsed and rewritten. If the first packet of an upper layer arrives late at
-  the keyframe where a viewer moves up, that viewer's picture can break until
-  it asks for another keyframe.
+  parsed and rewritten. A late first packet of the layer a viewer is
+  climbing to forfeits that keyframe, and the viewer waits for the next. The
+  first viewer of a scalable track that nobody was watching starts on its
+  lowest layer and climbs at the next keyframe.
 - **The light estimator on real networks.** It passes the simulated
   bottleneck tests and the load test, and ran against Chrome on loopback for
   24 seconds without a false alarm. It has not met a real mobile or Wi-Fi
   link, which is where estimators go wrong.
-- **UDP GSO**, which would cut the cost of sending further than `sendmmsg`.
+- **UDP GSO**, which might cut the cost of sending further than `sendmmsg`,
+  though it joins packets for one destination, and a viewer gets only a few
+  per frame.
 - **Viewer cost.** A viewer costs about 25 goroutines and half a megabyte of
   heap, most of it inside Pion's per-connection machinery.
-- **Relay tree corner.** Two relaying nodes losing their upstream at the
-  same moment and briefly choosing each other is handled in code but not
-  covered by a test.
-- **Token revocation.** A token is good until it expires; kicking ends a
-  session but does not stop its holder reconnecting.
+- **Revocation is by channel or by name on a channel**, not by single
+  token, and a node that starts while the registry is unreachable does not
+  know what was revoked until it is back.
 - **Origin failover is not seamless.** Viewers lose their picture for about
   four seconds while the publisher finds the new origin.
-- **Known corners in scalable video.** A late first packet of the layer a
-  viewer is climbing to forfeits that keyframe and the viewer waits for the
-  next.
 - **Moving off an over-subscribed origin** is written but not tested, and
   each move costs that edge's viewers a moment's interruption.
 - **The relay port is only as safe as its network.** Unproven connections are

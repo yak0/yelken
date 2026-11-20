@@ -59,6 +59,7 @@ type Ingest struct {
 	sessions map[string]*Publisher // by resource id
 	byName   map[string]*Publisher // by channel + "/" + publisher name
 	joining  map[string]int        // per channel: requests admitted but not yet registered
+	live     map[string]bool       // channels announced as started and not yet as ended
 }
 
 // unboundPrefix marks a publisher name that came from the client rather
@@ -66,7 +67,7 @@ type Ingest struct {
 const unboundPrefix = "anon-"
 
 func New(o Options) *Ingest {
-	return &Ingest{o: o, sessions: map[string]*Publisher{}, byName: map[string]*Publisher{}, joining: map[string]int{}}
+	return &Ingest{o: o, sessions: map[string]*Publisher{}, byName: map[string]*Publisher{}, joining: map[string]int{}, live: map[string]bool{}}
 }
 
 func (in *Ingest) event(typ, channel, publisher string) {
@@ -94,12 +95,69 @@ func (in *Ingest) reserve(channel, name string) bool {
 	return true
 }
 
-func (in *Ingest) unreserve(channel string) {
+// unreserve gives a held place back and reports how many publishers the
+// channel is left with, counting requests still being set up.
+func (in *Ingest) unreserve(channel string) (others int) {
 	in.mu.Lock()
+	defer in.mu.Unlock()
 	if in.joining[channel]--; in.joining[channel] <= 0 {
 		delete(in.joining, channel)
 	}
+	return in.settle(channel)
+}
+
+// settle counts the publishers a channel has here, counting requests still
+// being set up, and announces the channel's end if it was announced as
+// started and now has none. It is called with in.mu held, as every event
+// is: the receiver then sees events in the order things happened, and a
+// channel's start and end always come in pairs.
+func (in *Ingest) settle(channel string) (others int) {
+	others = in.joining[channel]
+	for _, q := range in.sessions {
+		if q.ch.Name == channel {
+			others++
+		}
+	}
+	if others == 0 && in.live[channel] {
+		delete(in.live, channel)
+		in.event(hooks.ChannelEnded, channel, "")
+	}
+	return others
+}
+
+// drop takes a session off the books and announces its departure, if it
+// was ever on them. Called with in.mu held.
+func (in *Ingest) drop(p *Publisher) {
+	if _, registered := in.sessions[p.id]; !registered {
+		return
+	}
+	delete(in.sessions, p.id)
+	if key := p.ch.Name + "/" + p.name; in.byName[key] == p {
+		delete(in.byName, key)
+	}
+	in.event(hooks.PublisherLeft, p.ch.Name, p.name)
+}
+
+// release gives up the claim on a channel that has no publishers left here.
+// The registry is asked outside the lock, so a publisher may have arrived
+// by the time it answers; the claim is then taken straight back rather than
+// left for the next heartbeat.
+func (in *Ingest) release(channel string) {
+	if in.o.Release == nil {
+		return
+	}
+	in.o.Release(channel)
+	in.mu.Lock()
+	busy := in.joining[channel] > 0
+	for _, q := range in.sessions {
+		busy = busy || q.ch.Name == channel
+	}
 	in.mu.Unlock()
+	if busy && in.o.Claim != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		in.o.Claim(ctx, channel)
+		cancel()
+	}
 }
 
 // Count returns the number of connected publishers.
@@ -147,6 +205,24 @@ func (in *Ingest) Kick(channel, name string) int {
 	return len(hit)
 }
 
+// KickRevoked disconnects the channel's publishers whose tokens were issued
+// at or before a moment, or only those issued to one name, and returns how
+// many there were.
+func (in *Ingest) KickRevoked(channel, name string, before int64) int {
+	in.mu.Lock()
+	var hit []*Publisher
+	for _, p := range in.sessions {
+		if p.ch.Name == channel && p.issued <= before && (name == "" || p.bound == name) {
+			hit = append(hit, p)
+		}
+	}
+	in.mu.Unlock()
+	for _, p := range hit {
+		p.Close()
+	}
+	return len(hit)
+}
+
 // CloseAll disconnects every publisher.
 func (in *Ingest) CloseAll() {
 	in.mu.Lock()
@@ -169,6 +245,8 @@ type Publisher struct {
 	pc      *webrtc.PeerConnection
 	rids    map[string]int // guarded by mu: layers arrive on separate goroutines
 	anon    bool           // the node made the name up
+	bound   string         // the name in its token, if any
+	issued  int64          // when its token was issued, unix seconds
 	stop    chan struct{}
 	started atomic.Bool
 
@@ -200,13 +278,6 @@ func (in *Ingest) HandlePost(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, "node is draining", http.StatusServiceUnavailable)
 		return
-	}
-	if in.o.Claim != nil {
-		if base := in.o.Claim(r.Context(), channel); base != "" {
-			w.Header().Set("Location", httpx.RedirectURL(base, r))
-			w.WriteHeader(http.StatusTemporaryRedirect)
-			return
-		}
 	}
 	offer, err := io.ReadAll(http.MaxBytesReader(w, r.Body, httpx.MaxSDP))
 	if err != nil || len(offer) == 0 {
@@ -241,28 +312,26 @@ func (in *Ingest) HandlePost(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "channel has the most publishers it allows", http.StatusConflict)
 		return
 	}
-	joined := false
+	claimed := false
 	defer func() {
-		in.unreserve(channel)
-		if joined || in.o.Release == nil {
-			return
-		}
-		// The join failed after the channel was claimed for it. If nobody
-		// else is publishing or joining here, give the claim back now
-		// rather than leave the channel pointing at this node until the
-		// claim runs out.
-		in.mu.Lock()
-		others := in.joining[channel]
-		for _, q := range in.sessions {
-			if q.ch.Name == channel {
-				others++
-			}
-		}
-		in.mu.Unlock()
-		if others == 0 {
-			in.o.Release(channel)
+		// If the join failed after the channel was claimed for it, or the
+		// session has already ended, and nobody else is publishing or
+		// joining here, the claim goes back now rather than leaving the
+		// channel pointing at this node until the claim runs out.
+		if in.unreserve(channel) == 0 && claimed {
+			in.release(channel)
 		}
 	}()
+	// The claim comes after the place is held, so that a publisher leaving
+	// at this moment sees someone arriving and keeps the channel here.
+	if in.o.Claim != nil {
+		if base := in.o.Claim(r.Context(), channel); base != "" {
+			w.Header().Set("Location", httpx.RedirectURL(base, r))
+			w.WriteHeader(http.StatusTemporaryRedirect)
+			return
+		}
+		claimed = true
+	}
 
 	pc, err := in.o.Engine.Ingest.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
@@ -281,6 +350,7 @@ func (in *Ingest) HandlePost(w http.ResponseWriter, r *http.Request) {
 	p := &Publisher{
 		in: in, id: randomID(12), name: name, ch: in.o.Hub.Get(channel), pc: pc,
 		rids: rids, stop: make(chan struct{}), anon: anon,
+		bound: claims.Name, issued: claims.IssuedAt,
 		tracks: map[hub.Kind]*pubTrack{},
 	}
 	pc.OnTrack(func(remote *webrtc.TrackRemote, _ *webrtc.RTPReceiver) { p.onTrack(remote) })
@@ -305,23 +375,22 @@ func (in *Ingest) HandlePost(w http.ResponseWriter, r *http.Request) {
 	key := channel + "/" + name
 	in.mu.Lock()
 	old := in.byName[key]
-	first := true
-	for _, q := range in.sessions {
-		first = first && q.ch.Name != channel
+	if old != nil {
+		in.drop(old)
 	}
 	in.sessions[p.id] = p
 	in.byName[key] = p
+	if !in.live[channel] {
+		in.live[channel] = true
+		in.event(hooks.ChannelStarted, channel, "")
+	}
+	in.event(hooks.PublisherJoined, channel, name)
 	in.mu.Unlock()
 	if old != nil {
 		old.Close()
 	}
-	joined = true
 	go p.run()
 	slog.Info("publisher joined", "channel", channel, "publisher", name)
-	if first {
-		in.event(hooks.ChannelStarted, channel, "")
-	}
-	in.event(hooks.PublisherJoined, channel, name)
 
 	w.Header().Set("Content-Type", "application/sdp")
 	w.Header().Set("Location", in.o.PublicURL+"/whip/"+channel+"/"+p.id)
@@ -502,32 +571,16 @@ func (p *Publisher) Close() {
 	for _, pt := range tracks {
 		p.ch.RemoveTrack(pt.t)
 	}
-	key := p.ch.Name + "/" + p.name
 	p.in.mu.Lock()
-	_, registered := p.in.sessions[p.id] // false if it never finished joining
-	delete(p.in.sessions, p.id)
-	if p.in.byName[key] == p {
-		delete(p.in.byName, key)
-	}
-	others := p.in.joining[p.ch.Name]
-	for _, q := range p.in.sessions {
-		if q.ch.Name == p.ch.Name {
-			others++
-		}
-	}
+	p.in.drop(p) // does nothing if it never finished joining, or was replaced
+	others := p.in.settle(p.ch.Name)
 	p.in.mu.Unlock()
 	// The claim is given up only when nobody else is publishing to the
 	// channel here or in the middle of joining. Releasing it while another
 	// publisher is arriving would leave the channel briefly ownerless, and
 	// a publisher routed in that moment could take it to another origin.
-	if p.in.o.Release != nil && others == 0 {
-		p.in.o.Release(p.ch.Name)
-	}
-	if registered {
-		p.in.event(hooks.PublisherLeft, p.ch.Name, p.name)
-		if others == 0 {
-			p.in.event(hooks.ChannelEnded, p.ch.Name, "")
-		}
+	if others == 0 {
+		p.in.release(p.ch.Name)
 	}
 	slog.Info("publisher left", "channel", p.ch.Name, "publisher", p.name)
 }

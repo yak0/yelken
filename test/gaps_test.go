@@ -132,6 +132,12 @@ func TestPauseWhenNothingFits(t *testing.T) {
 	v := c.watchVia("tight", 2, link)
 
 	state := func(name string) slotState { s, _ := v.slot(name); return s }
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("when it failed: alice %+v, bob %+v, estimate %d bit/s, link at %d bit/s with %d bytes queued and %d packets dropped",
+				state("alice"), state("bob"), v.estimate.Load(), link.rate.Load(), link.queued.Load(), link.Dropped.Load())
+		}
+	})
 	eventually(t, 15*time.Second, "both videos", func() bool {
 		return state("alice").Layer >= 0 && state("bob").Layer >= 0
 	})

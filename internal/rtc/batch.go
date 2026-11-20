@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"golang.org/x/net/ipv4"
+	"golang.org/x/net/ipv6"
 )
 
 const (
@@ -22,24 +23,38 @@ const (
 // node's CPU going to one system call per packet per viewer; this is how
 // that number comes down.
 type batcher struct {
-	conn *ipv4.PacketConn
+	conn batchWriter
+	v6   bool // the socket's address family; a socket only sends to its own
 
 	mu    sync.Mutex
 	msgs  [batchSize]ipv4.Message
 	bufs  [batchSize][1500]byte
 	addrs [batchSize]net.UDPAddr
-	ips   [batchSize][4]byte
+	ips   [batchSize][16]byte
 	n     int
 
 	wake chan struct{}
 	done chan struct{}
 }
 
-func newBatcher(sock *net.UDPConn) *batcher {
-	b := &batcher{conn: ipv4.NewPacketConn(sock), wake: make(chan struct{}, 1), done: make(chan struct{})}
+// batchWriter is what both address families' packet connections offer. The
+// two packages name the message type separately, but it is one type.
+type batchWriter interface {
+	WriteBatch(ms []ipv4.Message, flags int) (int, error)
+}
+
+func newBatcher(sock *net.UDPConn, v6 bool) *batcher {
+	b := &batcher{v6: v6, wake: make(chan struct{}, 1), done: make(chan struct{})}
+	size := net.IPv4len
+	if v6 {
+		b.conn = ipv6.NewPacketConn(sock)
+		size = net.IPv6len
+	} else {
+		b.conn = ipv4.NewPacketConn(sock)
+	}
 	for i := range b.msgs {
 		b.msgs[i].Buffers = make([][]byte, 1)
-		b.addrs[i].IP = b.ips[i][:]
+		b.addrs[i].IP = b.ips[i][:size]
 		b.msgs[i].Addr = &b.addrs[i]
 	}
 	go b.timer()
@@ -49,13 +64,21 @@ func newBatcher(sock *net.UDPConn) *batcher {
 // write queues a packet. The caller may reuse p as soon as write returns.
 func (b *batcher) write(p []byte, to netip.AddrPort) bool {
 	addr := to.Addr()
-	if !addr.Is4() || len(p) > len(b.bufs[0]) {
+	// Anything unusual goes the ordinary way: an address of the other
+	// family, an IPv4 address dressed as IPv6, a link-local address that
+	// needs its interface named, a packet too big for the buffers.
+	if addr.Is4() == b.v6 || addr.Is4In6() || addr.Zone() != "" || len(p) > len(b.bufs[0]) {
 		return false // the caller sends it directly
 	}
 	b.mu.Lock()
 	i := b.n
 	b.msgs[i].Buffers[0] = b.bufs[i][:copy(b.bufs[i][:], p)]
-	b.ips[i] = addr.As4()
+	if b.v6 {
+		b.ips[i] = addr.As16()
+	} else {
+		v4 := addr.As4()
+		copy(b.ips[i][:], v4[:])
+	}
 	b.addrs[i].Port = int(to.Port())
 	b.n++
 	switch b.n {

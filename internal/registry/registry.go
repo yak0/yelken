@@ -59,4 +59,15 @@ type Registry interface {
 	ChannelOwner(ctx context.Context, channel string) (owner string, ok bool, err error)
 	// ReleaseChannel gives up a claim if nodeID still holds it.
 	ReleaseChannel(ctx context.Context, channel, nodeID string) error
+
+	// Revoke records that tokens within a scope issued at or before a
+	// moment are no longer good. A scope is a channel name, or a channel
+	// name, a slash and the name a token was issued to. The record is kept
+	// for ttl, which should be at least as long as the longest-lived token
+	// it is meant to stop. A later moment replaces an earlier one, never
+	// the other way round.
+	Revoke(ctx context.Context, scope string, before time.Time, ttl time.Duration) error
+	// Revocations lists the records not yet forgotten: scope to moment, in
+	// unix seconds.
+	Revocations(ctx context.Context) (map[string]int64, error)
 }
