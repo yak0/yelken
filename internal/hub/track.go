@@ -95,6 +95,7 @@ type Track struct {
 	lastReq   [media.MaxLayers]atomic.Int64
 	packets   [media.MaxLayers]atomic.Uint64
 	bytes     [media.MaxLayers]atomic.Uint64
+	tiers     [media.MaxLayers][media.MaxTemporal]atomic.Uint64 // bytes per frame-rate tier
 	ssrc      [media.MaxLayers]atomic.Uint32
 	svc       atomic.Bool
 	newest    [media.MaxLayers]atomic.Uint32 // highest sequence number seen, plus seenBit
@@ -109,8 +110,8 @@ type Track struct {
 // layerRate is a bitrate sample taken over roughly the last second.
 type layerRate struct {
 	at    int64
-	bytes uint64
-	bps   int
+	bytes [media.MaxTemporal]uint64 // cumulative over tiers: entry c counts tiers 0 to c
+	bps   [media.MaxTemporal]int
 }
 
 // rtpOverhead approximates the header bytes each packet adds on the wire, so
@@ -173,6 +174,7 @@ func (t *Track) Write(p *media.Packet) {
 	}
 	t.packets[q].Add(1)
 	t.bytes[q].Add(uint64(len(p.Payload) + rtpOverhead))
+	t.tiers[q][min(int(p.Temporal), media.MaxTemporal-1)].Add(uint64(len(p.Payload) + rtpOverhead))
 	for w := range t.sinks {
 		if list := t.sinks[w].Load(); list != nil && len(*list) > 0 {
 			t.pool.enqueue(w, t, p)
@@ -310,26 +312,41 @@ func (t *Track) BestActive(max int, now int64) int {
 // not been measured yet. Every viewer of the track asks for this on its own
 // schedule; the sample is refreshed at most once a second and shared.
 func (t *Track) Bitrate(layer int, now int64) int {
+	return t.Rates(layer, now)[media.MaxTemporal-1]
+}
+
+// Rates returns what a layer costs to send at each frame rate: entry c is
+// the bitrate with frame-rate tiers 0 to c forwarded and the rest dropped,
+// so the last entry is the whole layer. A stream with no tiers has the same
+// figure in every entry.
+func (t *Track) Rates(layer int, now int64) (out [media.MaxTemporal]int) {
 	if layer < 0 || layer >= media.MaxLayers {
-		return 0
+		return out
 	}
 	t.rateMu.Lock()
 	defer t.rateMu.Unlock()
-	if !t.svc.Load() {
-		return t.sample(layer, now)
+	out = t.sample(layer, now)
+	if t.svc.Load() {
+		// A scalable layer needs every layer below it, so what it costs to
+		// send is the sum.
+		for l := 0; l < layer; l++ {
+			lower := t.sample(l, now)
+			for c := range out {
+				out[c] += lower[c]
+			}
+		}
 	}
-	// A scalable layer needs every layer below it, so what it costs to send
-	// is the sum.
-	sum := 0
-	for l := 0; l <= layer; l++ {
-		sum += t.sample(l, now)
-	}
-	return sum
+	return out
 }
 
-func (t *Track) sample(layer int, now int64) int {
+func (t *Track) sample(layer int, now int64) [media.MaxTemporal]int {
 	r := &t.rates[layer]
-	total := t.bytes[layer].Load()
+	var total [media.MaxTemporal]uint64
+	sum := uint64(0)
+	for c := range total {
+		sum += t.tiers[layer][c].Load()
+		total[c] = sum
+	}
 	switch {
 	case r.at == 0:
 		r.at, r.bytes = now, total
@@ -337,9 +354,11 @@ func (t *Track) sample(layer int, now int64) int {
 		// The layer stopped and came back since the last sample. A figure
 		// taken across the gap would be next to nothing, and a layer priced
 		// at next to nothing is one the allocator hands out for free.
-		r.at, r.bytes, r.bps = now, total, 0
+		r.at, r.bytes, r.bps = now, total, [media.MaxTemporal]int{}
 	case now-r.at >= int64(time.Second):
-		r.bps = int(float64(total-r.bytes) * 8 * float64(time.Second) / float64(now-r.at))
+		for c := range total {
+			r.bps[c] = int(float64(total[c]-r.bytes[c]) * 8 * float64(time.Second) / float64(now-r.at))
+		}
 		r.at, r.bytes = now, total
 	}
 	return r.bps

@@ -48,6 +48,13 @@ type Downtrack struct {
 	cur     int  // layer being forwarded, -1 before the first keyframe
 	target  int  // layer to move to at its next keyframe
 	held    bool // the layer being forwarded is above the limit and has been stopped; see SetLimit
+	// Frame-rate tiers. tlimit is the highest tier the bandwidth controller
+	// allows at the limit layer, tcur the highest being forwarded. tslow is
+	// when the stream began waiting for a point in the bitstream where a
+	// higher tier may be joined.
+	tlimit  int
+	tcur    int
+	tslow   int64
 	srcSSRC uint32
 	// floor and runOut mark where the current run began, in source and in
 	// outgoing numbering, so that packets and NACKs from before it can be
@@ -74,10 +81,21 @@ type Downtrack struct {
 
 	trace func(h *rtp.Header) // tests: called with every header sent
 
-	// For scalable video, where packets are dropped from inside the stream.
+	// Video is not forwarded packet for packet. Spatial layers and
+	// frame-rate tiers are dropped from inside the stream, and padding is
+	// added to it, so the distance between a source number and its outgoing
+	// number changes as the stream goes; srcRing remembers what it was at
+	// each place.
 	high    uint16 // highest source sequence number handled in this run
 	rising  bool   // the current picture is one in which the stream moves up a layer
 	srcRing [srcRingSize]srcEntry
+	// VP8 numbers its frames. pidOff is how many have been dropped since
+	// the last keyframe, which is what has to come off the numbers of the
+	// frames that follow; pidLast is the last frame counted.
+	pidOff  uint16
+	pidLast uint16
+	pidSeen bool
+	patched []byte // a payload copied in order to change its picture number
 
 	Packets atomic.Uint64
 	Bytes   atomic.Uint64
@@ -101,6 +119,7 @@ type seqEntry struct {
 	ssrc     uint32
 	tsOff    uint32
 	resentAt int64
+	pid      uint16 // what was taken off its VP8 picture number
 	layer    uint8
 	resent   uint8
 	filled   bool
@@ -121,8 +140,10 @@ const markSpan = 2048
 type srcEntry struct {
 	seq    uint16
 	off    uint16
+	pid    uint16 // what was coming off VP8 picture numbers then
 	state  uint8
 	limit  int8 // the layer being forwarded when the number was held
+	tcap   int8 // and the highest frame-rate tier
 	rising bool // and whether the stream was climbing within that picture
 }
 
@@ -134,7 +155,10 @@ const (
 
 func newDowntrack(kind hub.Kind, local *webrtc.TrackLocalStaticRTP, clock uint32, node *Totals) *Downtrack {
 	top := media.MaxLayers - 1
-	return &Downtrack{kind: kind, local: local, clock: clock, node: node, max: top, limit: top, cur: -1, target: -1, resend: resendBurst}
+	return &Downtrack{
+		kind: kind, local: local, clock: clock, node: node, max: top, limit: top, cur: -1, target: -1, resend: resendBurst,
+		tlimit: media.MaxTemporal - 1, tcur: media.MaxTemporal - 1,
+	}
 }
 
 // Bind attaches a source track. The stream restarts at the source's next
@@ -187,10 +211,17 @@ func (d *Downtrack) SetMax(max int) {
 // last frame held for that moment instead. (A viewer choosing a lower
 // quality for itself, with SetMax, is different: nothing is wrong, so the
 // higher layer plays on until the switch.)
-func (d *Downtrack) SetLimit(limit int) {
+func (d *Downtrack) SetLimit(limit int) { d.SetLevel(limit, media.MaxTemporal-1) }
+
+// SetLevel is SetLimit with a frame rate: at the limit layer, only
+// frame-rate tiers up to tiers are forwarded. Between "this layer" and "the
+// one below it" there is then "this layer at half the frame rate", which is
+// often the better picture for the same bits.
+func (d *Downtrack) SetLevel(limit, tiers int) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.limit = max(-1, min(limit, media.MaxLayers-1))
+	d.tlimit = max(0, min(tiers, media.MaxTemporal-1))
 	if d.kind != hub.Video {
 		return
 	}
@@ -210,6 +241,25 @@ func (d *Downtrack) State() (t *hub.Track, cur, max, limit int) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.src, d.cur, d.max, d.limit
+}
+
+// Tiers reports the highest frame-rate tier being forwarded and the highest
+// the bandwidth controller allows at the limit layer.
+func (d *Downtrack) Tiers() (cur, limit int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.tcur, d.tlimit
+}
+
+// twant is the highest frame-rate tier to forward on the layer being
+// forwarded. The controller's cap applies at its limit layer; a stream
+// still below that layer is costing less than was allowed and runs at full
+// rate.
+func (d *Downtrack) twant() int {
+	if d.cur >= d.limit {
+		return d.tlimit
+	}
+	return media.MaxTemporal - 1
 }
 
 // Tick re-evaluates which layer this viewer should be on. Switching up or
@@ -234,6 +284,18 @@ func (d *Downtrack) retarget(now int64) {
 			d.src.RequestKeyframe(d.target)
 		}
 		return
+	}
+	// A higher frame-rate tier is joined where the bitstream marks it safe.
+	// Most encoders mark such points several times a second; for one that
+	// never does, a keyframe is the way in.
+	switch {
+	case d.tcur >= d.twant():
+		d.tslow = 0
+	case d.tslow == 0:
+		d.tslow = now
+	case now-d.tslow > int64(2*time.Second):
+		d.tslow = now
+		d.src.RequestUpgradeKeyframe(d.cur)
 	}
 	want := d.src.BestActive(min(d.max, d.limit), now)
 	if want < 0 {
@@ -301,29 +363,30 @@ func (d *Downtrack) WritePacket(t *hub.Track, p *media.Packet) {
 			return
 		}
 		d.restart(p)
-		d.forward(p)
+		d.sequence(p, false)
 		d.catchUp(t, p)
 		return
-	case d.fresh && media.SeqNewer(d.floor, seq):
-		return // a late packet from before the switch point
 	case d.held:
 		return // above what the link is allowed; waiting for the lower layer's keyframe
 	}
-	d.forward(p)
+	if d.kind == hub.Audio {
+		d.forward(p)
+		return
+	}
+	d.sequence(p, false)
 }
 
-// forward sends one packet of the current run with rewritten numbering.
+// forward sends one audio packet of the current run with rewritten
+// numbering. Audio is forwarded packet for packet, so the distance between
+// its source and outgoing numbers is constant within a run.
 func (d *Downtrack) forward(p *media.Packet) {
-	if media.SeqNewer(p.Header.SequenceNumber, d.high) {
-		d.high = p.Header.SequenceNumber
-	}
 	if d.fresh && p.Header.SequenceNumber-d.floor > markSpan && media.SeqNewer(p.Header.SequenceNumber, d.floor) {
 		d.fresh = false // nothing from before the run can still be on its way
 	}
-	d.forwardAt(p, d.seqOff, p.Header.Marker)
+	d.forwardAt(p, d.seqOff, p.Header.Marker, 0)
 }
 
-func (d *Downtrack) forwardAt(p *media.Packet, off uint16, marker bool) {
+func (d *Downtrack) forwardAt(p *media.Packet, off uint16, marker bool, pid uint16) {
 	seq := p.Header.SequenceNumber
 	out := seq + off
 	ts := p.Header.Timestamp + d.tsOff
@@ -338,9 +401,9 @@ func (d *Downtrack) forwardAt(p *media.Packet, off uint16, marker bool) {
 	if d.runFresh && out-d.runOut > markSpan && media.SeqNewer(out, d.runOut) {
 		d.runFresh = false // every number a NACK can still name is in this run
 	}
-	*e = seqEntry{out: out, src: seq, ssrc: p.Header.SSRC, tsOff: d.tsOff, layer: p.Layer, filled: true, marker: marker}
+	*e = seqEntry{out: out, src: seq, ssrc: p.Header.SSRC, tsOff: d.tsOff, pid: pid, layer: p.Layer, filled: true, marker: marker}
 	d.resend = min(d.resend+len(p.Payload)/resendShare, resendBurst)
-	d.write(p, out, ts, marker)
+	d.write(p, out, ts, marker, pid)
 }
 
 // writeSVC forwards scalable video. All spatial layers arrive in one stream;
@@ -357,23 +420,39 @@ func (d *Downtrack) writeSVC(t *hub.Track, p *media.Packet) {
 		// on whichever one the viewer is allowed, with no climb.
 		d.cur = max(min(d.max, d.limit), 0)
 		d.target = d.cur
-		d.svcPacket(p)
+		d.tcur = d.twant()
+		d.sequence(p, true)
 		// The packets after a late keyframe, as in catchUp.
 		if newest, ok := t.Newest(int(p.Layer)); ok {
 			seq := p.Header.SequenceNumber + 1
 			for n := 0; n < srcRingSize/2 && !media.SeqNewer(seq, newest); n, seq = n+1, seq+1 {
 				if q := t.Lookup(int(p.Layer), seq, p.Header.SSRC); q != nil {
-					d.svcPacket(q)
+					d.sequence(q, true)
 				}
 			}
 		}
 		return
 	}
-	d.svcPacket(p)
+	d.sequence(p, true)
 }
 
-// svcPacket decides one packet of scalable video.
-func (d *Downtrack) svcPacket(p *media.Packet) {
+// keeps reports whether a packet is part of what the viewer is sent, given
+// the layer and the frame-rate tier being forwarded. Padding from the
+// publisher belongs to no layer and always goes through.
+func keeps(p *media.Packet, layer, tiers int, svc bool) bool {
+	if len(p.Payload) == 0 {
+		return true
+	}
+	if svc && int(p.Spatial) > layer {
+		return false
+	}
+	return int(p.Temporal) <= tiers
+}
+
+// sequence decides one video packet of the current run: whether the viewer
+// gets it, and under which number. svc says the stream is scalable video,
+// where spatial layers are chosen by dropping packets as well.
+func (d *Downtrack) sequence(p *media.Packet, svc bool) {
 	seq := p.Header.SequenceNumber
 	if !media.SeqNewer(seq, d.high) {
 		// Late. It is numbered by the offset that was in force at its place
@@ -385,15 +464,16 @@ func (d *Downtrack) svcPacket(p *media.Packet) {
 			return
 		}
 		e.state = srcDone
-		// Judged by the layer that was being forwarded at its place in
-		// the stream, not the one being forwarded now: its picture's other
-		// packets were kept or dropped by that rule.
-		if int(p.Spatial) <= int(e.limit) {
+		// Judged by the layer and tier that were being forwarded at its
+		// place in the stream, not the ones being forwarded now: its
+		// picture's other packets were kept or dropped by that rule.
+		if keeps(p, int(e.limit), int(e.tcap), svc) {
 			// The same goes for the end-of-picture mark: it belongs on
 			// this packet if it closed the highest layer then being sent,
 			// unless the stream was climbing within that picture, in which
 			// case more of the picture followed.
-			d.forwardAt(p, e.off, p.Header.Marker || (p.End && int(p.Spatial) == int(e.limit) && !e.rising))
+			marker := p.Header.Marker || (svc && p.End && int(p.Spatial) == int(e.limit) && !e.rising)
+			d.forwardAt(p, e.off, marker, e.pid)
 		} else {
 			d.pad(seq + e.off)
 		}
@@ -407,7 +487,10 @@ func (d *Downtrack) svcPacket(p *media.Packet) {
 		for g := d.high + 1; g != seq; g++ {
 			// "Rising" here means what endsPicture means by it: still below
 			// the layer being climbed to, so more of the picture follows.
-			d.srcRing[g%srcRingSize] = srcEntry{seq: g, off: d.seqOff, state: srcReserved, limit: int8(d.cur), rising: d.rising && d.cur != d.target}
+			d.srcRing[g%srcRingSize] = srcEntry{
+				seq: g, off: d.seqOff, pid: d.pidOff, state: srcReserved,
+				limit: int8(d.cur), tcap: int8(d.tcur), rising: d.rising && d.cur != d.target,
+			}
 		}
 	}
 	d.high = seq
@@ -416,7 +499,7 @@ func (d *Downtrack) svcPacket(p *media.Packet) {
 	// the start of any picture, because lower layers never depend on higher
 	// ones. Going up needs a layer frame that is not predicted from earlier
 	// pictures of its own layer, which in practice means a keyframe.
-	if p.Begin {
+	if svc && p.Begin {
 		if p.Spatial == 0 {
 			if d.target < d.cur {
 				d.cur = d.target
@@ -429,12 +512,40 @@ func (d *Downtrack) svcPacket(p *media.Packet) {
 			d.cur++
 		}
 	}
+	// Frame-rate tiers work the same way along the other axis. Dropping a
+	// tier is free at the start of any frame: lower tiers never depend on
+	// higher ones. Picking one up again needs a frame that says nothing
+	// before it is needed: a keyframe, a frame marked as a switching point
+	// (VP9), or the first frame of the next tier up that depends only on
+	// the base tier (VP8). Tiers are climbed one at a time in that last
+	// case, since such a frame vouches only for its own tier.
+	if p.Begin && (!svc || p.Spatial == 0) {
+		switch want := d.twant(); {
+		case want < d.tcur:
+			d.tcur = want
+		case want == d.tcur:
+		case p.Keyframe || (p.SwitchUp && int(p.Temporal) <= d.tcur):
+			d.tcur = want
+		case p.Sync && int(p.Temporal) == d.tcur+1:
+			d.tcur++
+		}
+	}
+	if p.Keyframe {
+		// A keyframe starts the decoder afresh, picture numbers included.
+		d.pidOff, d.pidSeen = 0, false
+	}
 
 	d.srcRing[seq%srcRingSize] = srcEntry{seq: seq, off: d.seqOff, state: srcDone}
-	if int(p.Spatial) <= d.cur {
-		d.forwardAt(p, d.seqOff, d.endsPicture(p))
-	} else {
-		d.seqOff-- // dropped: later packets close up the gap
+	if keeps(p, d.cur, d.tcur, svc) {
+		d.forwardAt(p, d.seqOff, d.endsPicture(p, svc), d.pidOff)
+		return
+	}
+	d.seqOff-- // dropped: later packets close up the gap
+	if p.PicIDLen > 0 && (!d.pidSeen || p.PicID != d.pidLast) {
+		// The first packet seen of a dropped VP8 frame. The frames after
+		// it are renumbered so that the viewer does not wait for it.
+		d.pidOff++
+		d.pidLast, d.pidSeen = p.PicID, true
 	}
 }
 
@@ -442,8 +553,8 @@ func (d *Downtrack) svcPacket(p *media.Packet) {
 // for its picture. The source marks the final packet of the top layer; when
 // that layer is not forwarded, the mark has to move down to the last packet
 // of the highest layer that is.
-func (d *Downtrack) endsPicture(p *media.Packet) bool {
-	return p.Header.Marker || (p.End && int(p.Spatial) == d.cur && (!d.rising || d.cur == d.target))
+func (d *Downtrack) endsPicture(p *media.Packet, svc bool) bool {
+	return p.Header.Marker || (svc && p.End && int(p.Spatial) == d.cur && (!d.rising || d.cur == d.target))
 }
 
 // pad sends an empty packet under an outgoing sequence number that was held
@@ -549,7 +660,7 @@ func (d *Downtrack) catchUp(t *hub.Track, key *media.Packet) {
 	seq := key.Header.SequenceNumber + 1
 	for n := 0; n < seqMapSize/2 && !media.SeqNewer(seq, newest); n, seq = n+1, seq+1 {
 		if p := t.Lookup(int(key.Layer), seq, key.Header.SSRC); p != nil {
-			d.forward(p)
+			d.sequence(p, false)
 		}
 	}
 }
@@ -596,6 +707,8 @@ func (d *Downtrack) restart(p *media.Packet) {
 		d.tsOff = out - p.Header.Timestamp
 	}
 	d.cur, d.target = int(p.Layer), int(p.Layer)
+	d.tcur, d.tslow = d.twant(), 0
+	d.pidOff, d.pidSeen = 0, false
 	d.srcSSRC = p.Header.SSRC
 	d.floor, d.fresh = p.Header.SequenceNumber, true
 	d.runOut, d.runFresh = p.Header.SequenceNumber+d.seqOff, true
@@ -603,15 +716,28 @@ func (d *Downtrack) restart(p *media.Packet) {
 	d.srcRing = [srcRingSize]srcEntry{}
 }
 
-func (d *Downtrack) write(p *media.Packet, seq uint16, ts uint32, marker bool) {
+func (d *Downtrack) write(p *media.Packet, seq uint16, ts uint32, marker bool, pid uint16) {
 	d.scratch.Header = p.Header
 	d.scratch.Header.SequenceNumber = seq
 	d.scratch.Header.Timestamp = ts
 	d.scratch.Header.Marker = marker
+	d.scratch.Payload = p.Payload
+	if pid != 0 && p.PicIDLen > 0 {
+		// Frames before this one were dropped on purpose, and a VP8
+		// receiver that finds a picture number missing waits for it. The
+		// payload is shared by every viewer of the track, so the change is
+		// made in a copy; viewers getting every frame never come here.
+		d.patched = append(d.patched[:0], p.Payload...)
+		mask := uint16(0x7F)
+		if p.PicIDLen == 2 {
+			mask = 0x7FFF
+		}
+		media.PutPictureID(d.patched, p.PicIDAt, p.PicIDLen, (p.PicID-pid)&mask)
+		d.scratch.Payload = d.patched
+	}
 	if d.trace != nil {
 		d.trace(&d.scratch.Header)
 	}
-	d.scratch.Payload = p.Payload
 	if d.local.WriteRTP(&d.scratch) == nil {
 		d.Packets.Add(1)
 		d.Bytes.Add(uint64(len(p.Payload)))
@@ -621,6 +747,16 @@ func (d *Downtrack) write(p *media.Packet, seq uint16, ts uint32, marker bool) {
 }
 
 // retransmit answers a NACK for one outgoing sequence number.
+// promised finds the source packet an outgoing number is being held for.
+func (d *Downtrack) promised(out uint16) (src uint16, ok bool) {
+	for i := range d.srcRing {
+		if e := &d.srcRing[i]; e.state == srcReserved && e.seq+e.off == out {
+			return e.seq, true
+		}
+	}
+	return 0, false
+}
+
 func (d *Downtrack) retransmit(out uint16) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -633,24 +769,38 @@ func (d *Downtrack) retransmit(out uint16) {
 	if d.runFresh && media.SeqNewer(d.runOut, out) {
 		return
 	}
+	now := time.Now().UnixNano()
 	if !e.filled || e.out != out {
 		// Never sent. That is what happens to a packet an overloaded
 		// worker dropped before it got here, and the viewer is asking for
-		// exactly those. Within a run the outgoing number is the source's
-		// plus a constant, so the packet can still be found. Not for
-		// scalable video, where the difference changes packet by packet.
+		// exactly those.
 		behind := d.lastSeq - out
-		if !d.started || behind == 0 || behind >= seqMapSize/2 || (d.kind == hub.Video && d.src.SVC()) {
+		if !d.started || behind == 0 || behind >= seqMapSize/2 {
 			return
 		}
-		src := out - d.seqOff
-		p := d.src.Lookup(d.cur, src, d.srcSSRC)
-		if p == nil {
-			return
+		if d.kind == hub.Audio {
+			// Audio's outgoing number is the source's plus a constant.
+			if p := d.src.Lookup(0, out-d.seqOff, d.srcSSRC); p != nil {
+				d.forwardAt(p, d.seqOff, p.Header.Marker, 0)
+			}
+		} else if src, ok := d.promised(out); ok {
+			// Video's is not, but a number is held for every source packet
+			// skipped over, and the packet is handled now as it would have
+			// been had it merely arrived late.
+			layer, svc := d.cur, d.src.SVC()
+			if svc {
+				layer = 0 // scalable video is one stream, kept under layer 0
+			}
+			if p := d.src.Lookup(layer, src, d.srcSSRC); p != nil {
+				d.sequence(p, svc)
+			}
 		}
-		*e = seqEntry{out: out, src: src, ssrc: d.srcSSRC, tsOff: d.tsOff, layer: uint8(d.cur), filled: true, marker: p.Header.Marker}
+		// Rationed from here on like any packet that has been sent once.
+		if e.filled && e.out == out {
+			e.resent, e.resentAt = 1, now
+		}
+		return
 	}
-	now := time.Now().UnixNano()
 	if e.resent >= resendMaxTries || now-e.resentAt < int64(resendMinGap) {
 		return
 	}
@@ -661,7 +811,7 @@ func (d *Downtrack) retransmit(out uint16) {
 	d.resend -= len(p.Payload)
 	e.resent++
 	e.resentAt = now
-	d.write(p, out, p.Header.Timestamp+e.tsOff, e.marker)
+	d.write(p, out, p.Header.Timestamp+e.tsOff, e.marker, e.pid)
 	d.Resent.Add(1)
 	d.node.Resent.Add(1)
 }

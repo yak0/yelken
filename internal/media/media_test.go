@@ -135,3 +135,51 @@ func TestParseStripsPaddingAndExtensions(t *testing.T) {
 		t.Errorf("Raw did not round-trip: %v", err)
 	}
 }
+
+// The VP8 descriptor says where a frame begins, which frame-rate tier it is
+// in and what its picture number is, and the number can be written back.
+func TestVP8Descriptor(t *testing.T) {
+	// X set; I, L and T set; 15-bit picture id 0x1234; TL0PICIDX 7;
+	// TID 2 with Y set; then the payload header of a delta frame.
+	b := []byte{0x90, 0xE0, 0x92, 0x34, 0x07, 0xA0, 0x01, 0xFF}
+	d, ok := ParseVP8(b)
+	if !ok || !d.Begin || !d.Layered || d.Temporal != 2 || !d.Sync || d.PictureID != 0x1234 || d.IDAt != 2 || d.IDLen != 2 || d.Header != 6 {
+		t.Fatalf("ParseVP8 = %+v, %v", d, ok)
+	}
+	p := &Packet{Payload: b}
+	Annotate(p, "video/VP8")
+	if p.Keyframe || !p.Begin || p.Temporal != 2 || !p.Sync || p.PicID != 0x1234 || p.PicIDLen != 2 {
+		t.Errorf("Annotate = %+v", p)
+	}
+	c := append([]byte(nil), b...)
+	PutPictureID(c, d.IDAt, d.IDLen, 0x7FFE)
+	if got, _ := ParseVP8(c); got.PictureID != 0x7FFE || got.Temporal != 2 || c[4] != 0x07 {
+		t.Errorf("after writing picture id 0x7FFE: %+v, bytes % x", got, c)
+	}
+
+	// Seven-bit picture id, no tiers, continuation packet.
+	short := []byte{0x80, 0x80, 0x45, 0xAA}
+	d, ok = ParseVP8(short)
+	if !ok || d.Begin || d.Layered || d.PictureID != 0x45 || d.IDLen != 1 || d.Header != 3 {
+		t.Errorf("seven-bit id: %+v, %v", d, ok)
+	}
+	PutPictureID(short, d.IDAt, d.IDLen, 0x7F)
+	if got, _ := ParseVP8(short); got.PictureID != 0x7F || got.IDLen != 1 {
+		t.Errorf("after writing a seven-bit id: %+v", got)
+	}
+	// No descriptor extension at all, and descriptors cut short.
+	if d, ok := ParseVP8([]byte{0x10, 0x00}); !ok || !d.Begin || d.IDLen != 0 || d.Header != 1 {
+		t.Errorf("bare descriptor: %+v, %v", d, ok)
+	}
+	for _, cut := range [][]byte{nil, {0x90}, {0x90, 0x80}, {0x90, 0x80, 0x92}, {0x90, 0x20}} {
+		if _, ok := ParseVP8(cut); ok {
+			t.Errorf("a descriptor cut short at % x was accepted", cut)
+		}
+	}
+	// VP9: the switching-up bit.
+	q := &Packet{Payload: []byte{0x28, 0x50}} // L set, begin; TID 2, U set, SID 0
+	Annotate(q, "video/VP9")
+	if q.Temporal != 2 || !q.SwitchUp || !q.Begin {
+		t.Errorf("VP9 tiers: %+v", q)
+	}
+}

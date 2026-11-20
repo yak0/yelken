@@ -235,7 +235,11 @@ func (e *Egress) HandlePost(w http.ResponseWriter, r *http.Request) {
 	if est != nil {
 		// With an estimator, every stream starts capped at its lowest
 		// layer and earns the higher ones.
-		v.setLimits(make([]int, len(v.slots)))
+		start := make([]int, len(v.slots))
+		for i := range start {
+			start[i] = whole(0)
+		}
+		v.setLimits(start)
 	}
 
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {

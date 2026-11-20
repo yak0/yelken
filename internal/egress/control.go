@@ -117,10 +117,17 @@ func (c *control) endTrial(failed bool) (before []int) {
 	return before
 }
 
+// setLimits applies a level to each video stream: a layer and, within it,
+// how many frame-rate tiers.
 func (v *Viewer) setLimits(limits []int) {
 	for i, s := range v.slots {
-		if s.video != nil {
-			s.video.SetLimit(limits[i])
+		if s.video == nil {
+			continue
+		}
+		if limits[i] < 0 {
+			s.video.SetLimit(layerPaused)
+		} else {
+			s.video.SetLevel(limits[i]/media.MaxTemporal, limits[i]%media.MaxTemporal)
 		}
 	}
 }
@@ -143,12 +150,29 @@ func (v *Viewer) demands(now int64) (ds []demand, limits []int, audio int) {
 		}
 		t, _, max, limit := s.video.State()
 		limits[i] = limit
+		if limit >= 0 {
+			_, tiers := s.video.Tiers()
+			limits[i] = limit*media.MaxTemporal + tiers
+		}
 		if t == nil {
 			continue
 		}
-		ds[i].max = max
+		ds[i].max = whole(max)
 		for _, l := range t.ActiveLayers(now) {
-			ds[i].rates[l] = rateOr(t, l, now, nominalRate[l])
+			rates := t.Rates(l, now)
+			full := rates[media.MaxTemporal-1]
+			if full <= 0 {
+				full = nominalRate[l]
+			}
+			ds[i].rates[whole(l)] = full
+			// A lower frame rate is a level of its own only if the stream
+			// has the tiers for it and dropping them saves something
+			// worth having.
+			for c, below := media.MaxTemporal-2, full; c >= 0; c-- {
+				if rates[c] > 0 && rates[c] < below/10*9 {
+					ds[i].rates[l*media.MaxTemporal+c], below = rates[c], rates[c]
+				}
+			}
 		}
 	}
 	return ds, limits, audio
@@ -178,7 +202,7 @@ func (v *Viewer) landed(ds []demand, limits []int) bool {
 		if s.video == nil {
 			continue
 		}
-		if t, cur, _, _ := s.video.State(); t != nil && cur < ds[i].effective(limits[i]) {
+		if t, cur, _, _ := s.video.State(); t != nil && cur < ds[i].effective(limits[i])/media.MaxTemporal {
 			return false
 		}
 	}
@@ -239,7 +263,7 @@ func (v *Viewer) adapt(now int64) {
 		if !c.unlimited {
 			c.unlimited = true
 			for i := range limits {
-				limits[i] = media.MaxLayers - 1
+				limits[i] = levels - 1
 			}
 			v.setLimits(limits)
 			return

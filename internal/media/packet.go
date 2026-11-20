@@ -13,6 +13,11 @@ import (
 // Layer 0 is the lowest quality.
 const MaxLayers = 3
 
+// MaxTemporal is the number of frame-rate tiers within a layer that are told
+// apart. Tier 0 is the base; a stream with more tiers than this has the
+// extra ones counted as the top one.
+const MaxTemporal = 3
+
 // Packet is immutable once it has been handed to a track.
 type Packet struct {
 	Header   rtp.Header // header extensions are stripped at ingest
@@ -29,6 +34,23 @@ type Packet struct {
 	Begin       bool // first packet of a layer frame
 	End         bool // last packet of a layer frame
 	Independent bool // layer frame not predicted from earlier pictures
+
+	// Frame-rate tiers, for codecs that have them (VP8 and VP9). Temporal
+	// is the tier a packet's frame belongs to, 0 being the one every other
+	// depends on. A forwarder halves a stream's frame rate by dropping the
+	// top tier, and may start forwarding a tier again only where the
+	// bitstream says nothing earlier is needed: Sync (VP8) says this frame
+	// depends only on tier 0, SwitchUp (VP9) says frames of higher tiers
+	// after this one depend on nothing before it.
+	Sync     bool
+	SwitchUp bool
+	// VP8 numbers its frames, and a receiver that sees a number missing
+	// waits for it. When frames are dropped on purpose the numbers that
+	// follow have to be closed up, so the place of the number in the
+	// payload is kept: PicIDLen is 0 if there is none.
+	PicID    uint16
+	PicIDAt  uint8
+	PicIDLen uint8
 
 	rawOnce sync.Once
 	raw     []byte

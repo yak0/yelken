@@ -2,26 +2,41 @@ package egress
 
 import "yelken/internal/media"
 
-// demand describes one video stream to the allocator.
-type demand struct {
-	rates [media.MaxLayers]int // bits per second of each active layer; 0 means inactive
-	max   int                  // the viewer's own cap; negative means paused
+// levels is the number of steps on a video stream's quality ladder: each
+// layer at each frame rate. Level l*MaxTemporal+c is layer l with frame-rate
+// tiers 0 to c forwarded, so the last level of a layer is the layer whole.
+// The ladder is ordered by layer first: the top layer at half its frame
+// rate ranks above the middle layer at full rate.
+const levels = media.MaxLayers * media.MaxTemporal
+
+// whole is the level of a layer at its full frame rate.
+func whole(layer int) int {
+	if layer < 0 {
+		return layer
+	}
+	return layer*media.MaxTemporal + media.MaxTemporal - 1
 }
 
-// effective returns the layer a stream actually gets under a limit: the
-// highest active layer at or below both the limit and the viewer's cap, or
-// failing that the lowest active layer. It returns -1 for a stream that is
+// demand describes one video stream to the allocator.
+type demand struct {
+	rates [levels]int // bits per second of each level on offer; 0 means there is none
+	max   int         // the viewer's own cap, as a level; negative means paused
+}
+
+// effective returns the level a stream actually gets under a limit: the
+// highest level on offer at or below both the limit and the viewer's cap, or
+// failing that the lowest on offer. It returns -1 for a stream that is
 // paused or has no active layer.
 func (d demand) effective(limit int) int {
 	if d.max < 0 || limit < 0 {
 		return -1
 	}
-	for l := min(limit, d.max, media.MaxLayers-1); l >= 0; l-- {
+	for l := min(limit, d.max, levels-1); l >= 0; l-- {
 		if d.rates[l] > 0 {
 			return l
 		}
 	}
-	for l := 0; l < media.MaxLayers; l++ {
+	for l := 0; l < levels; l++ {
 		if d.rates[l] > 0 {
 			return l
 		}
@@ -42,7 +57,7 @@ func (d demand) next(limit int) int {
 		// that is above the viewer's own cap.
 		return d.effective(0)
 	}
-	for l := cur + 1; l <= min(d.max, media.MaxLayers-1); l++ {
+	for l := cur + 1; l <= min(d.max, levels-1); l++ {
 		if d.rates[l] > 0 {
 			return l
 		}
@@ -99,7 +114,7 @@ func allocate(budget int, ds []demand, start []int) []int {
 		}
 	}
 	for {
-		best, bestLayer, bestDelta := -1, media.MaxLayers, 0
+		best, bestLayer, bestDelta := -1, levels, 0
 		for i, d := range ds {
 			n := d.next(limits[i])
 			if n < 0 {
@@ -126,7 +141,7 @@ func allocate(budget int, ds []demand, start []int) []int {
 // changed. This is how the controller probes for capacity the estimator has
 // not seen yet.
 func stepUp(ds []demand, limits []int) bool {
-	best, bestLayer := -1, media.MaxLayers
+	best, bestLayer := -1, levels
 	for i, d := range ds {
 		if d.next(limits[i]) < 0 {
 			continue

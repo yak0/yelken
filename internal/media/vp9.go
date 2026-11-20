@@ -13,6 +13,7 @@ type VP9 struct {
 	Begin       bool  // first packet of a layer frame
 	End         bool  // last packet of a layer frame
 	Independent bool  // not predicted from earlier pictures (P bit clear)
+	SwitchUp    bool  // U: higher temporal layers after this depend on nothing before it
 }
 
 // ParseVP9 reads the descriptor at the start of a VP9 RTP payload.
@@ -42,6 +43,7 @@ func ParseVP9(b []byte) (VP9, bool) {
 			return VP9{}, false
 		}
 		d.Temporal = b[i] >> 5
+		d.SwitchUp = b[i]&0x10 != 0
 		d.Spatial = (b[i] >> 1) & 0x07
 	}
 	return d, true
@@ -60,12 +62,22 @@ func Annotate(p *Packet, mime string) {
 		p.Keyframe = d.Independent && d.Begin && d.Spatial == 0
 		if d.Layers && d.Spatial < MaxLayers {
 			p.Scalable = true
-			p.Spatial, p.Temporal = d.Spatial, d.Temporal
+			p.Spatial, p.Temporal = d.Spatial, min(d.Temporal, MaxTemporal-1)
 			p.Begin, p.End, p.Independent = d.Begin, d.End, d.Independent
+			p.SwitchUp = d.SwitchUp
 		}
 		return
 	}
 	p.Keyframe = IsKeyframeStart(mime, p.Payload)
+	if strings.EqualFold(mime, "video/vp8") {
+		if d, ok := ParseVP8(p.Payload); ok {
+			p.Begin = d.Begin
+			p.PicID, p.PicIDAt, p.PicIDLen = d.PictureID, d.IDAt, d.IDLen
+			if d.Layered {
+				p.Temporal, p.Sync = min(d.Temporal, MaxTemporal-1), d.Sync
+			}
+		}
+	}
 }
 
 // Quality is the packet's position on the track's quality ladder, 0 being
