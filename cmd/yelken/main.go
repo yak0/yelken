@@ -71,7 +71,7 @@ func main() {
 		go func() { slog.Error("pprof", "err", http.ListenAndServe(*pprofAddr, nil)) }()
 	}
 	if *demo {
-		runDemo(*codec)
+		runDemo(*codec, *estimator)
 		return
 	}
 
@@ -161,12 +161,12 @@ func fatal(what string, err error) {
 // origin on :8081, edges on :8082 and :8083. The nodes share an in-memory
 // registry but talk to each other over real sockets, exactly as separate
 // machines would.
-func runDemo(codec string) {
+func runDemo(codec, estimator string) {
 	reg := registry.NewMemory()
 	start := func(id, addr string, origin, edge bool) *node.Node {
 		n, err := node.Start(node.Config{
 			ID: id, Origin: origin, Edge: edge, HTTPAddr: addr, Secret: "demo", Registry: reg,
-			RelayAddr: "127.0.0.1:0", RTC: rtc.Config{BindIP: "127.0.0.1", Loopback: true, VideoCodec: codec},
+			RelayAddr: "127.0.0.1:0", RTC: rtc.Config{BindIP: "127.0.0.1", Loopback: true, VideoCodec: codec, Estimator: estimator},
 			KeyframeInterval: 2 * time.Second, Static: web.Files,
 		})
 		if err != nil {

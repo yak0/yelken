@@ -353,7 +353,9 @@ func (e *lightEstimator) updateTarget(now int64) {
 		return
 	}
 	dt := float64(now-last) / float64(time.Second)
-	grown := e.target * math.Pow(1.08, math.Min(dt, 1))
+	// What is arriving intact has been proven, so the estimate is never
+	// below it; beyond that it grows a few percent a second.
+	grown := math.Max(e.target*math.Pow(1.08, math.Min(dt, 1)), e.acked)
 	e.target = math.Min(lightMax, math.Min(grown, 1.5*e.acked+10_000))
 	e.target = math.Max(e.target, lightMin)
 }

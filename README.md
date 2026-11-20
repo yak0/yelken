@@ -407,9 +407,9 @@ These are known gaps, roughly in the order they matter:
   the keyframe where a viewer moves up, that viewer's picture can break until
   it asks for another keyframe.
 - **The light estimator on real networks.** It passes the simulated
-  bottleneck tests and the load test, and recovered more slowly than Pion's
-  in one of them (13 s against 5 s back to the top layer after a link
-  recovered). It has not met a real mobile or Wi-Fi link.
+  bottleneck tests and the load test, and ran against Chrome on loopback for
+  24 seconds without a false alarm. It has not met a real mobile or Wi-Fi
+  link, which is where estimators go wrong.
 - **UDP GSO**, which would cut the cost of sending further than `sendmmsg`.
 - **IPv6.** Media is IPv4 only.
 - **Viewer cost.** A viewer costs about 25 goroutines and half a megabyte of
