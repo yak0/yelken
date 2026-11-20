@@ -74,7 +74,8 @@ with a throwaway self-signed certificate, so there are no certificates to
 issue or rotate; each side then proves it holds the cluster secret with an
 HMAC over a value TLS derives from that one session, which someone in the
 middle cannot reproduce. Media datagrams are sealed with AES-256-GCM under a
-key derived from the same session.
+key derived from the same session, and each side refuses a datagram it has
+already seen, so one recorded off the wire cannot be played back.
 
 **Relay trees.** An edge does not always pull from the origin. If the origin
 is in another region, it first looks for a node in its own region that
@@ -100,6 +101,16 @@ Each outgoing stream forwards one simulcast layer and rewrites sequence
 numbers and timestamps, so the viewer sees one continuous stream across layer
 switches, publisher reconnects and origin failovers. New viewers start on the
 lowest layer and climb.
+
+**Codecs.** A cluster uses one video codec, set with `-video-codec`: VP8
+(the default), H.264, VP9 or AV1. All four have been published from Chrome as
+three-layer simulcast and watched through an edge with the layers switching.
+Two things to know. Chrome sends VP9 or AV1 as simulcast only if every layer
+is given a `scalabilityMode` (for example `L1T3`); without one it sends just
+the first, lowest layer and says nothing. And browsers list simulcast layers
+lowest first; an encoder that lists them highest first must add
+`?layers=high-first` to its WHIP URL, since nothing in the offer tells the two
+apart.
 
 **Scalable video (VP9 SVC).** A publisher can instead send one VP9 stream
 with its spatial layers inside it (`scalabilityMode: 'L3T3_KEY'` in a browser,
@@ -189,10 +200,19 @@ or from the command line:
 yelken token -auth-secret $AUTH_SECRET -channel show -view -ttl 2h
 ```
 
+**Names.** A publisher's name comes from its token if the token has one, and
+then cannot be changed by the client. Otherwise the client chooses with
+`?publisher=`, and when tokens are in use that choice is prefixed `anon-`, so
+a token that names nobody cannot appear to viewers as someone a token does
+name. A publisher that gives no name at all gets a made-up one and, unlike a
+named one, does not have its slot kept for it when it leaves: it will come
+back under a different made-up name and should get the same place.
+
 **Removing someone.** A token cannot be withdrawn once issued, so issue
 short-lived ones. To end sessions now, `POST /admin/kick/<channel>` on a node
 disconnects that channel's viewers and publishers there, or one publisher
-with `?publisher=<name>`.
+with `?publisher=<name>`. The `/admin` endpoints work only on a node started
+with `-admin-token`; without one they are off rather than open.
 
 **What a node refuses.** Channel and publisher names outside
 `[A-Za-z0-9._-]{1,64}`; offers over 256 KB; more than `-max-publishers` (16)
@@ -203,6 +223,8 @@ within 4 KB and six seconds.
 
 **Viewers behind UDP-blocking networks** reach a node over TCP when it is
 started with `-rtc-tcp :443`. ICE prefers UDP, so everyone else is unaffected.
+`-rtc-ipv6` also serves media over IPv6, on the same port number; those
+sockets are not batched yet.
 
 **Metrics** are at `/metrics` in the Prometheus text format: viewers,
 publishers, channels, bytes and packets sent and resent, packets dropped by
@@ -216,6 +238,8 @@ overloaded workers, relay links, and process CPU, heap and goroutines.
 | An origin dies | Its channel claim expires. Publishers reconnect through the router to another origin, which claims the channel. Edges see the new owner and pull from it. Viewers stay connected to their edge and their stream continues with no gap in sequence numbers. Measured: about 4 seconds without picture, no viewer reconnecting. |
 | The relay loses packets | The edge NACKs them and the origin resends from history. |
 | The registry is unreachable | Existing sessions and relay links keep running. The router keeps routing on its last snapshot. Origins keep accepting publishers. |
+| Two origins end up with publishers of one channel (possible while the registry is unreachable) | When the registry answers again, the origin that does not hold the claim disconnects its publishers of that channel; they reconnect through the router and join the others. |
+| Every edge reconnects to a new origin at once | Each later checks, at a random moment, whether the origin is feeding more nodes than it should, and if so moves to a relay. |
 | A relaying edge dies | Edges that pulled from it reconnect to the origin. Their viewers stay connected. |
 | A node has more viewers than it can serve | Its viewers are moved to lower layers and the router stops sending it new ones. |
 | An edge is drained (SIGTERM or `POST /admin/drain`) | The router stops sending it viewers, connected viewers are told to reconnect, and it exits when they have left. |
@@ -307,11 +331,46 @@ front of them. `Dockerfile` builds a small image with both binaries.
 - a plain WHEP player with no data channel, and more publishers than slots
 - an edge at its viewer limit refusing more and the router going elsewhere
 
+- two origins holding one channel, resolved when the registry returns
+- a second drain waiting for the first instead of cutting it short
+- thirty publishers arriving at once on a channel that allows three
+- an unnamed publisher reconnecting and a one-slot viewer seeing it again
+- a client-chosen name marked so it cannot pass for a token's name
+- admin endpoints refusing everything on a node with no admin token
+- streams of 140,000 packets, through two wraps of the 16-bit sequence
+  number, for audio, simulcast and scalable video, with NACKs answered
+  throughout
+- the light estimator across a wrap of the viewer's 24-bit feedback clock
+- viewers over IPv6, and a publisher that lists its layers highest first
+
 Six fuzzers cover the RTP and VP9 parsers, the token verifier, the relay
 datagram handlers and the SDP readers. Fuzzing the token verifier found two
 ways one signed token could be spelled differently and still verify (loose
 base64 padding bits, and line breaks, which Go's decoder skips). Neither let
 anyone change what a token grants; both are closed.
+
+### What a review found
+
+Three independent readers went through the code, one area each, and reported
+about thirty defects. They are fixed, with tests for the ones a test can
+reach. The worst is worth recording, because every test passed with it in
+place: a marker left at the point where a viewer's stream started was
+compared with sequence numbers as though it could never be more than half
+the 16-bit number space behind. After 32,768 packets it was, and from then
+the node discarded that viewer's next 32,767 packets as "older than the
+start". That is sound going silent after eleven minutes, and a high video
+layer freezing after two. No test, load run or browser check had kept one
+stream going that long.
+
+Others of note: two origins could both hold a channel indefinitely; a
+recorded relay datagram, played back, could black out a stream for a minute,
+and a recorded NACK could be used to aim bursts of media at an address;
+three simulcast layers arriving at once could write to an unguarded map and
+crash the node; the publisher cap could be passed by arriving all at once;
+with no admin token set, anyone could drain a node; a termination signal
+after an admin drain exited without waiting for it; and the light estimator
+stopped measuring delay for good once the viewer's 24-bit clock wrapped,
+which happens every twelve days.
 
 `.github/workflows/ci.yml` runs all of it. It has not been run, as the
 repository has no remote yet.
@@ -419,7 +478,6 @@ These are known gaps, roughly in the order they matter:
   24 seconds without a false alarm. It has not met a real mobile or Wi-Fi
   link, which is where estimators go wrong.
 - **UDP GSO**, which would cut the cost of sending further than `sendmmsg`.
-- **IPv6.** Media is IPv4 only.
 - **Viewer cost.** A viewer costs about 25 goroutines and half a megabyte of
   heap, most of it inside Pion's per-connection machinery.
 - **Relay tree corner.** Two relaying nodes losing their upstream at the
@@ -429,9 +487,16 @@ These are known gaps, roughly in the order they matter:
   session but does not stop its holder reconnecting.
 - **Origin failover is not seamless.** Viewers lose their picture for about
   four seconds while the publisher finds the new origin.
-- **Simulcast layer order** is taken from the offer, lowest first, which is
-  what browsers send. Encoders that list layers the other way round will have
-  them numbered backwards.
+- **Known corners in scalable video.** A late first packet of the layer a
+  viewer is climbing to forfeits that keyframe and the viewer waits for the
+  next.
+- **Moving off an over-subscribed origin** is written but not tested, and
+  each move costs that edge's viewers a moment's interruption.
+- **The relay port is only as safe as its network.** Unproven connections are
+  limited and timed out, but someone who can reach the port can still keep
+  most of that allowance busy. Keep it off the public internet.
+- **A short cluster secret can be guessed offline** by whoever receives a
+  proof made with it. Use sixteen random characters or more.
 
 ## Layout
 
