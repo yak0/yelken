@@ -109,6 +109,14 @@ type Guard struct {
 	Revoked func(channel, name string, issuedAt int64) bool
 }
 
+// Withdrawn reports whether the token behind a session has been revoked
+// since the session was let in. A revocation ends the sessions it finds; one
+// that was being set up at that moment is not yet there to be found, so it
+// asks again once it is.
+func (g Guard) Withdrawn(channel string, c Claims) bool {
+	return len(g.Secret) > 0 && g.Revoked != nil && g.Revoked(channel, c.Name, c.IssuedAt)
+}
+
 // Check decides whether a request may publish to or watch a channel. On
 // refusal it returns the HTTP status to answer with.
 func (g Guard) Check(r *http.Request, channel string, publish bool) (Claims, int, error) {

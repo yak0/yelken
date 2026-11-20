@@ -264,6 +264,11 @@ func (e *Egress) HandlePost(w http.ResponseWriter, r *http.Request) {
 	e.mu.Lock()
 	e.viewers[v.id] = v
 	e.mu.Unlock()
+	if e.o.Guard.Withdrawn(channel, claims) {
+		v.Close()
+		http.Error(w, auth.ErrRevoked.Error(), http.StatusUnauthorized)
+		return
+	}
 
 	answer, err := negotiate(pc, string(offer))
 	if err != nil {

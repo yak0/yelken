@@ -389,6 +389,11 @@ func (in *Ingest) HandlePost(w http.ResponseWriter, r *http.Request) {
 	if old != nil {
 		old.Close()
 	}
+	if in.o.Guard.Withdrawn(channel, claims) {
+		p.Close()
+		http.Error(w, auth.ErrRevoked.Error(), http.StatusUnauthorized)
+		return
+	}
 	go p.run()
 	slog.Info("publisher joined", "channel", channel, "publisher", name)
 

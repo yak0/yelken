@@ -36,10 +36,23 @@ docker compose kill edge-1 >/dev/null 2>&1
 marks+="$(grep -c '^[0-9]' "$out")"
 wait $load || true
 
+# Withdrawing tokens crosses processes through Redis: ask the surviving edge,
+# then see what the surviving origin says to the token the test has been
+# using. Before, it accepts the token and refuses the body (400); after, it
+# refuses the token (401).
+port=8092; [ "$owner" = origin-2 ] && port=8091
+answer() { curl -s -o /dev/null -w '%{http_code}' -X POST --data-binary 'not an offer' "http://127.0.0.1:$port/whip/break-$$?token=$token"; }
+before=$(answer)
+ended=$(curl -s -X POST -H "Authorization: Bearer $ADMIN" "http://127.0.0.1:8082/admin/revoke/break-$$")
+sleep 2
+revoked="token revocation: the surviving origin answered $before before and $(answer) after edge-2 was asked to revoke (want 400 then 401); edge-2 ended $ended sessions"
+
 echo
 grep -v '^ice \|^turn \|^pc ' "$out" | awk -v marks="$marks" '
   BEGIN { split(marks, m, " ") }
   /^[0-9]/ && seen { row++; note = ""; if (row == m[1]) note = "   <- origin killed about here"; if (row == m[2]) note = "   <- edge-1 killed about here"; print $0 note; next }
   /^second/ { seen = 1 }
   { print }'
+echo
+echo "$revoked"
 rm -f "$out"
