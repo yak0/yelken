@@ -15,6 +15,8 @@ import (
 	"yelken/internal/auth"
 	"yelken/internal/node"
 	"yelken/internal/synth"
+
+	"github.com/pion/webrtc/v4"
 )
 
 func do(t *testing.T, method, url, bearer string, body []byte) (int, string) {
@@ -342,6 +344,65 @@ func TestTokenRevocation(t *testing.T) {
 	} else {
 		t.Cleanup(v.Close)
 	}
+
+	// A request let in just before a revocation and completed just after
+	// it: the token passed the check, the offer arrives late, and the
+	// session must not be the one that got away.
+	fay := token(auth.Claims{Channel: "held", View: true, Name: "fay@example.com"}, earlier)
+	pc, err := clientAPI().NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly})
+	offer, err := offerFor(pc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, feed := io.Pipe()
+	answered := make(chan int, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPost, e1.URL()+"/whep/held?token="+fay, body)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			answered <- 0
+			return
+		}
+		res.Body.Close()
+		answered <- res.StatusCode
+	}()
+	time.Sleep(300 * time.Millisecond) // the headers are in and the token has been checked
+	already := e1.Stats().Viewers
+	if status, text := do(t, http.MethodPost, e2.URL()+"/admin/revoke/held?name=fay%40example.com", "admin", nil); status != http.StatusOK {
+		t.Fatalf("revoking a name that is an email address: status %d %s", status, text)
+	}
+	eventually(t, 3*time.Second, "the other edge to learn of it", func() bool {
+		status, _ := do(t, http.MethodPost, e1.URL()+"/whep/held?token="+fay, "", []byte(offer))
+		return status == http.StatusUnauthorized
+	})
+	feed.Write([]byte(offer))
+	feed.Close()
+	if status := <-answered; status != http.StatusUnauthorized {
+		t.Errorf("a request whose token was revoked while its offer was on the way: status %d, want 401", status)
+	}
+	if n := e1.Stats().Viewers; n != already {
+		t.Errorf("%d viewers on the edge, %d before; the late session was let in", n, already)
+	}
+	if status, _ := do(t, http.MethodPost, e2.URL()+"/admin/revoke/held?name=anon-bob", "admin", nil); status != http.StatusBadRequest {
+		t.Errorf("revoking a client-chosen name, which no token carries: status %d, want 400", status)
+	}
+
+	// The registry comes back empty, as a Redis restarted without its data
+	// does. The nodes still know, go on refusing, and write it back.
+	c.reg.Reset()
+	eventually(t, 3*time.Second, "the nodes to write the revocations back", func() bool {
+		revs, _ := c.reg.Revocations(t.Context())
+		_, show := revs["show"]
+		_, held := revs["held/fay@example.com"]
+		return show && held
+	})
+	refused(watch(e1, ben), "ben's token after the registry lost everything")
+	refused(watch(e3, undated), "an undated token after the registry lost everything")
 
 	// With the registry out of reach the request fails rather than
 	// appearing to work on one node.

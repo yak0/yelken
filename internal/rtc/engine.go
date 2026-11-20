@@ -37,7 +37,12 @@ type Config struct {
 }
 
 // Flush pushes out the media waiting in a worker's send batch.
-func (e *Engine) Flush(worker int) { e.conn.Flush(worker) }
+func (e *Engine) Flush(worker int) {
+	e.conn.Flush(worker)
+	if e.conn6 != nil {
+		e.conn6.Flush(worker)
+	}
+}
 
 // Route sends everything for a viewer's address through its worker's socket.
 func (e *Engine) Route(to netip.AddrPort, worker int) { e.family(to).Route(to, worker) }

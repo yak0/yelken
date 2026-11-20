@@ -111,21 +111,24 @@ func suite(t *testing.T, r Registry, advance func(time.Duration)) {
 	r.Revoke(ctx, "show/alice", at.Add(5*time.Second), 10*ttl)
 	r.Revoke(ctx, "show", at.Add(-time.Minute), ttl) // earlier: must not move it back
 	revs, err := r.Revocations(ctx)
-	if err != nil || len(revs) != 2 || revs["show"] != at.Unix() || revs["show/alice"] != at.Unix()+5 {
+	if err != nil || len(revs) != 2 || revs["show"].Before != at.Unix() || revs["show/alice"].Before != at.Unix()+5 {
 		t.Errorf("Revocations = %v, %v", revs, err)
 	}
+	if left := time.Until(revs["show/alice"].Expires); left < 8*ttl || left > 10*ttl+time.Second {
+		t.Errorf("a record kept for %v says it lapses in %v", 10*ttl, left)
+	}
 	r.Revoke(ctx, "show", at.Add(time.Minute), ttl)
-	if revs, _ := r.Revocations(ctx); revs["show"] != at.Unix()+60 {
+	if revs, _ := r.Revocations(ctx); revs["show"].Before != at.Unix()+60 {
 		t.Errorf("a later revocation did not replace the earlier: %v", revs)
 	}
 	advance(ttl + 50*time.Millisecond)
-	if revs, _ := r.Revocations(ctx); len(revs) != 1 || revs["show/alice"] != at.Unix()+5 {
+	if revs, _ := r.Revocations(ctx); len(revs) != 1 || revs["show/alice"].Before != at.Unix()+5 {
 		t.Errorf("after the short one lapsed: %v", revs)
 	}
 	// Writing clears out what has lapsed, and a lapsed record does not
 	// hold a new one to its old moment.
 	r.Revoke(ctx, "show", at, ttl)
-	if revs, _ := r.Revocations(ctx); len(revs) != 2 || revs["show"] != at.Unix() {
+	if revs, _ := r.Revocations(ctx); len(revs) != 2 || revs["show"].Before != at.Unix() {
 		t.Errorf("a new revocation after the old one lapsed: %v", revs)
 	}
 }

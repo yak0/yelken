@@ -238,10 +238,15 @@ every token for that channel issued up to that moment, or with
 that node at once and on every other within a heartbeat, and the tokens are
 refused from then on, also by nodes that start later. Tokens issued a second
 or more afterwards are unaffected, so the people who should stay are given
-new ones. A token with no `iat` counts as older than any revocation. The
-record is kept for a day unless `?for=<duration>` says otherwise; it needs
-to outlast the longest-lived token it is meant to stop. If the registry
-cannot be reached the request fails rather than taking effect on one node.
+new ones. A token with no `iat` counts as older than any revocation, and one
+stamped later than the node's clock at the moment of revocation survives it,
+so the issuer's clock and the nodes' need to agree. The record is kept for a
+day unless `?for=<duration>` says otherwise; it needs to outlast the
+longest-lived token it is meant to stop. If the registry cannot be reached
+the request fails rather than taking effect on one node. Everything else in
+the registry is rebuilt by heartbeats if it is lost; revocations are not, so
+each node keeps what it has learned and writes it back if the registry
+returns without it.
 
 `POST /admin/kick/<channel>` only disconnects: that channel's viewers and
 publishers on that one node, or one publisher with `?publisher=<name>`, who
@@ -371,8 +376,9 @@ front of them. `Dockerfile` builds a small image with both binaries.
   publisher over the cap, admin endpoints without the token, then the kick
 - tokens withdrawn for one name and for a whole channel: sessions ending on
   the other nodes, the tokens refused there and on a node started later,
-  newer tokens and other channels untouched, and the request failing when
-  the registry is down
+  newer tokens and other channels untouched, a request that holds its offer
+  back until after the revocation, a registry that comes back empty, and the
+  request failing when the registry is down
 - a hostile relay peer: no TLS, no proof, a megabyte before proving anything,
   silence; and 3000 junk datagrams at the media and relay ports during a
   stream, which goes on without a missing packet
@@ -475,6 +481,14 @@ reconnect. The reviewer found the last by writing a random model of
 publishers and viewers and comparing each long-lived viewer with a fresh one:
 about six states in a hundred differed. That model is now a test, and none
 do.
+
+A fifth pass went over token revocation the day it was written. A request
+could present a token, hold back its offer until the token had been revoked,
+and then be let in for good, because the check had already been passed and
+nothing looked again; a Redis restarted without its data made every node
+forget every revocation at its next heartbeat; and IPv6 viewers' packets sat
+in their batch until a timer sent them, because the workers flushed only the
+IPv4 sockets. All three are fixed and the first two have tests.
 
 `.github/workflows/ci.yml` runs all of it. It has not been run, as the
 repository has no remote yet.

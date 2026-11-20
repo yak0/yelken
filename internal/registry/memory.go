@@ -44,6 +44,14 @@ func (m *Memory) SetDown(down bool) {
 	m.mu.Unlock()
 }
 
+// Reset empties the registry, as a Redis restarted without its data would
+// be: reachable again, remembering nothing.
+func (m *Memory) Reset() {
+	m.mu.Lock()
+	m.nodes, m.channels, m.revoked = map[string]memNode{}, map[string]memClaim{}, map[string]memRevocation{}
+	m.mu.Unlock()
+}
+
 var errDown = errors.New("registry unavailable")
 
 func (m *Memory) PutNode(_ context.Context, n NodeInfo, ttl time.Duration) error {
@@ -156,17 +164,17 @@ func (m *Memory) Revoke(_ context.Context, scope string, before time.Time, ttl t
 	return nil
 }
 
-func (m *Memory) Revocations(context.Context) (map[string]int64, error) {
+func (m *Memory) Revocations(context.Context) (map[string]Revocation, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.down {
 		return nil, errDown
 	}
 	now := time.Now()
-	out := map[string]int64{}
+	out := map[string]Revocation{}
 	for scope, rec := range m.revoked {
 		if now.Before(rec.expires) {
-			out[scope] = rec.before
+			out[scope] = Revocation{rec.before, rec.expires}
 		} else {
 			delete(m.revoked, scope)
 		}

@@ -136,7 +136,7 @@ type Node struct {
 	stopped bool
 
 	revMu   sync.RWMutex
-	revoked map[string]int64 // scope to moment; see registry.Revoke
+	revoked map[string]registry.Revocation // by scope; see registry.Revoke
 	// revSync is held across fetching or writing revocations and taking
 	// them in, so that a list fetched before a revocation was made here
 	// cannot be applied after it and undo it.
@@ -360,8 +360,14 @@ func (n *Node) routes() http.Handler {
 	// should be at least as long as the longest-lived token (default 24h).
 	mux.HandleFunc("POST /admin/revoke/{channel}", admin(func(w http.ResponseWriter, r *http.Request) {
 		channel, name := r.PathValue("channel"), r.URL.Query().Get("name")
-		if !httpx.ValidName(channel) || (name != "" && !httpx.ValidName(name)) {
+		// The name is whatever the issuer put in its tokens, which need
+		// not be a name a publisher could show; it is only compared.
+		if !httpx.ValidName(channel) || len(name) > 256 {
 			http.Error(w, "invalid channel or name", http.StatusBadRequest)
+			return
+		}
+		if strings.HasPrefix(name, "anon-") {
+			http.Error(w, "names beginning with anon- were chosen by clients and are in no token; revoke the channel, or kick the publisher", http.StatusBadRequest)
 			return
 		}
 		if n.cfg.AuthSecret == "" {
@@ -393,7 +399,8 @@ func (n *Node) routes() http.Handler {
 			http.Error(w, "registry unavailable; nothing was revoked", http.StatusServiceUnavailable)
 			return
 		}
-		fmt.Fprintf(w, "%d\n", n.applyRevocations(map[string]int64{scope: now.Unix()}, false))
+		ended, _ := n.applyRevocations(map[string]registry.Revocation{scope: {Before: now.Unix(), Expires: now.Add(keep)}}, false)
+		fmt.Fprintf(w, "%d\n", ended)
 	}))
 	if n.cfg.Static != nil {
 		mux.Handle("/", http.FileServerFS(n.cfg.Static))
@@ -406,19 +413,21 @@ func (n *Node) routes() http.Handler {
 func (n *Node) isRevoked(channel, name string, issuedAt int64) bool {
 	n.revMu.RLock()
 	defer n.revMu.RUnlock()
-	if before, ok := n.revoked[channel]; ok && issuedAt <= before {
-		return true
+	now := time.Now()
+	hit := func(scope string) bool {
+		r, ok := n.revoked[scope]
+		return ok && issuedAt <= r.Before && now.Before(r.Expires)
 	}
-	if name == "" {
-		return false
-	}
-	before, ok := n.revoked[channel+"/"+name]
-	return ok && issuedAt <= before
+	return hit(channel) || (name != "" && hit(channel+"/"+name))
 }
 
 // syncRevocations fetches the cluster's revocations and ends the sessions
 // that new ones apply to. If the registry cannot be reached the node keeps
-// refusing what it already knew to refuse.
+// refusing what it already knew to refuse; and if the registry comes back
+// having lost its contents, as a Redis restarted without its data does, the
+// node writes back what it knows rather than forget it. The registry is soft
+// state everywhere else, rebuilt by heartbeats; this is the one thing in it
+// that nothing would otherwise rebuild.
 func (n *Node) syncRevocations() {
 	if n.cfg.AuthSecret == "" {
 		return
@@ -431,31 +440,48 @@ func (n *Node) syncRevocations() {
 	if err != nil {
 		return
 	}
-	n.applyRevocations(revs, true)
+	_, lost := n.applyRevocations(revs, true)
+	for scope, r := range lost {
+		ctx, cancel := context.WithTimeout(n.ctx, n.cfg.Heartbeat)
+		err := n.cfg.Registry.Revoke(ctx, scope, time.Unix(r.Before, 0), time.Until(r.Expires))
+		cancel()
+		if err == nil {
+			slog.Warn("the registry had lost a revocation; written back", "scope", scope)
+		}
+	}
 }
 
-// applyRevocations takes in revocations, ends the sessions that any new or
-// later one applies to, and returns how many that was. If the set is the
-// registry's complete list, whatever is missing from it has lapsed and is
-// forgotten. Called with revSync held.
-func (n *Node) applyRevocations(revs map[string]int64, complete bool) (ended int) {
-	n.revMu.Lock()
+// applyRevocations takes in revocations and ends the sessions that any new
+// or later one applies to, returning how many that was. If the set is the
+// registry's complete list, it also returns what this node knows, and has
+// not yet let lapse, that the list lacks. Called with revSync held.
+func (n *Node) applyRevocations(revs map[string]registry.Revocation, complete bool) (ended int, lost map[string]registry.Revocation) {
+	now := time.Now()
 	fresh := map[string]int64{}
-	for scope, before := range revs {
-		if before > n.revoked[scope] {
-			fresh[scope] = before
+	lost = map[string]registry.Revocation{}
+	n.revMu.Lock()
+	for scope, r := range revs {
+		if r.Before > n.revoked[scope].Before {
+			fresh[scope] = r.Before
 		}
 	}
+	merged := revs
 	if complete {
-		n.revoked = revs
-	} else {
-		if n.revoked == nil {
-			n.revoked = map[string]int64{}
+		for scope, mine := range n.revoked {
+			if got, listed := revs[scope]; mine.Expires.After(now) && (!listed || got.Before < mine.Before) {
+				merged[scope], lost[scope] = mine, mine
+			}
 		}
-		for scope, before := range fresh {
-			n.revoked[scope] = before
+	} else {
+		merged = n.revoked
+		if merged == nil {
+			merged = map[string]registry.Revocation{}
+		}
+		for scope := range fresh {
+			merged[scope] = revs[scope]
 		}
 	}
+	n.revoked = merged
 	n.revMu.Unlock()
 	for scope, before := range fresh {
 		channel, name, _ := strings.Cut(scope, "/")
@@ -464,7 +490,7 @@ func (n *Node) applyRevocations(revs map[string]int64, complete bool) (ended int
 	if ended > 0 {
 		slog.Info("tokens revoked; sessions ended", "sessions", ended)
 	}
-	return ended
+	return ended, lost
 }
 
 // claim tries to make this node the channel's origin. It returns the base

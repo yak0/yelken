@@ -169,19 +169,19 @@ func (r *Redis) Revoke(ctx context.Context, scope string, before time.Time, ttl 
 		scope, before.Unix(), now.Add(ttl).UnixMilli(), now.UnixMilli()).Err()
 }
 
-func (r *Redis) Revocations(ctx context.Context) (map[string]int64, error) {
+func (r *Redis) Revocations(ctx context.Context) (map[string]Revocation, error) {
 	all, err := r.c.HGetAll(ctx, r.prefix+"revoked").Result()
 	if err != nil {
 		return nil, err
 	}
 	now := r.now().UnixMilli()
-	out := make(map[string]int64, len(all))
+	out := make(map[string]Revocation, len(all))
 	for scope, v := range all {
 		b, e, ok := strings.Cut(v, ":")
 		before, err1 := strconv.ParseInt(b, 10, 64)
 		expires, err2 := strconv.ParseInt(e, 10, 64)
 		if ok && err1 == nil && err2 == nil && expires > now {
-			out[scope] = before
+			out[scope] = Revocation{before, time.UnixMilli(expires)}
 		}
 	}
 	return out, nil

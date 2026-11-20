@@ -67,7 +67,12 @@ type Registry interface {
 	// it is meant to stop. A later moment replaces an earlier one, never
 	// the other way round.
 	Revoke(ctx context.Context, scope string, before time.Time, ttl time.Duration) error
-	// Revocations lists the records not yet forgotten: scope to moment, in
-	// unix seconds.
-	Revocations(ctx context.Context) (map[string]int64, error)
+	// Revocations lists the records not yet forgotten, by scope.
+	Revocations(ctx context.Context) (map[string]Revocation, error)
+}
+
+// Revocation is one record made by Revoke.
+type Revocation struct {
+	Before  int64     // tokens issued at or before this moment, in unix seconds, are refused
+	Expires time.Time // when the record is forgotten
 }
