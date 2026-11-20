@@ -266,3 +266,60 @@ func TestFrameRateTiersWithLatePackets(t *testing.T) {
 		t.Errorf("the numbers held for the late dropped frame should be filled with padding; sent %s", sent)
 	}
 }
+
+// Padding sent to probe the link is numbered into the stream after each
+// frame. Everything from the publisher that follows moves up by as many
+// numbers, a packet from before the padding that turns up late still gets
+// the number that was held for it, and a viewer that did not get a padding
+// packet and asks for it is sent padding again.
+func TestProbePaddingIsNumberedIntoTheStream(t *testing.T) {
+	r := newTierRig(t)
+	r.deliver(r.next(true)...)
+	r.deliver(r.next(false)...)
+	r.take()
+
+	r.d.SetProbe(600_000) // 75 kB a second: about 2.5 kB, nine packets, per frame
+	f1, f2, f3 := r.next(false), r.next(false), r.next(false)
+	r.deliver(f1...)
+	r.deliver(f2[1]) // the frame's last packet, its first one missing
+	r.deliver(f3...)
+	r.deliver(f2[0]) // late, from before two rounds of padding
+	sent := r.take() // also checks: no number twice, no holes
+	pads := strings.Count(sent, "pad")
+	if pads < 12 || pads > 40 {
+		t.Errorf("%d padding packets over three frames at 600 kbit/s; expected about nine a frame once the clock is running\n  %s", pads, sent)
+	}
+	if got := strings.Count(sent, ":"); got != 6 {
+		t.Errorf("%d media packets went out, want all 6\n  %s", got, sent)
+	}
+	if r.d.Padded.Load() != uint64(pads*probeSize) {
+		t.Errorf("padding counted as %d bytes for %d packets", r.d.Padded.Load(), pads)
+	}
+
+	// A padding number is asked for again.
+	var padSeq uint16
+	for i, o := range r.d.seqMap {
+		if o.filled && o.padding {
+			padSeq = r.d.seqMap[i].out
+			break
+		}
+	}
+	r.seqs, r.out = nil, nil
+	r.d.retransmit(padSeq)
+	if len(r.out) != 1 || r.out[0] != "pad" || r.seqs[0] != padSeq {
+		t.Errorf("asked again for padding number %d, got %v %v", padSeq, r.out, r.seqs)
+	}
+	r.seqs, r.out = nil, nil
+	r.d.retransmit(padSeq)
+	if len(r.out) != 0 {
+		t.Errorf("asked a second time at once; that should be rationed like any resend, got %v", r.out)
+	}
+
+	// Stopped: frames go out with nothing added.
+	r.d.SetProbe(0)
+	r.deliver(r.next(false)...)
+	r.deliver(r.next(false)...)
+	if sent := r.take(); strings.Contains(sent, "pad") {
+		t.Errorf("padding after the probe was stopped: %s", sent)
+	}
+}

@@ -35,6 +35,13 @@ const (
 	// calmFor is how long a link must have been free of congestion for a
 	// viewer to be tried on every layer at once rather than one step.
 	calmFor = time.Minute
+	// probeFor is how long padding is sent, at the rate of the raise being
+	// considered, before the raise is made. A viewer whose link has never
+	// shown a limit is asked for only probeBrief: most such links have
+	// room, and every viewer waits out the probe before its first good
+	// picture.
+	probeFor   = time.Second
+	probeBrief = 500 * time.Millisecond
 	// settle is how long after a failed trial is undone the path is left
 	// to recover. The queue the trial built takes a while to drain and the
 	// estimator goes on reporting it; lowering further for that would
@@ -76,6 +83,12 @@ type control struct {
 	trialAt   int64
 	trialCost int
 
+	// A probe comes before a trial. For probeFor the viewer is sent padding
+	// making up the difference between what it gets now and what the raise
+	// would cost; if the link takes it, the raise goes ahead and is watched
+	// as a trial, and if not, nothing the viewer could see has changed.
+	probe *probe
+
 	// ceiling is the send rate of the cheapest allocation known to fail,
 	// zero if none. hold is the wait before trying at or above it again.
 	// Raises below it wait only holdBase, and succeeding at them proves
@@ -84,6 +97,12 @@ type control struct {
 	// climbed back to the middle.
 	ceiling int
 	hold    time.Duration
+}
+
+type probe struct {
+	before, next []int // the limits now, and the ones the raise would set
+	cost         int   // what the raise would send
+	until        int64
 }
 
 // near reports whether a send rate reaches the ceiling, give or take what
@@ -188,6 +207,25 @@ func rateOr(t *hub.Track, layer int, now int64, fallback int) int {
 	return fallback
 }
 
+// padding makes one of the viewer's flowing video streams carry padding at
+// about bps bits a second, or stops all padding with 0. It reports whether
+// a stream was found to carry it.
+func (v *Viewer) padding(bps int) bool {
+	now, found := time.Now().UnixNano(), false
+	for _, s := range v.slots {
+		if s.video == nil {
+			continue
+		}
+		if bps > 0 && !found && s.video.Flowing(now) {
+			s.video.SetProbe(bps)
+			found = true
+		} else {
+			s.video.SetProbe(0)
+		}
+	}
+	return found
+}
+
 // sending is what the viewer is sent under a set of limits.
 func sending(ds []demand, limits []int, audio int) int {
 	total := audio
@@ -235,6 +273,28 @@ func (v *Viewer) adapt(now int64) {
 	}
 	if c.trial != nil && c.trialAt != 0 && now-c.trialAt >= int64(probeWindow) {
 		c.endTrial(false) // it held
+	}
+
+	if pr := c.probe; pr != nil {
+		troubled := v.e.o.Hub.Pool.Behind(v.worker, now) || (c.est != nil && c.est.HasFeedback() && c.est.Congested())
+		if !troubled && now < pr.until {
+			return // still asking
+		}
+		v.padding(0)
+		c.probe = nil
+		if troubled {
+			// The link, or the node, has no room for it. This counts
+			// against the level exactly as a failed trial would, and the
+			// path is given the same time to recover before anything is
+			// read into what the estimator says next.
+			c.trial, c.trialAt, c.trialCost = pr.before, now, pr.cost
+			c.endTrial(true)
+			c.lastCongested, c.settleUntil, c.strainedSince = now, now+int64(settle), 0
+			return
+		}
+		c.trial, c.trialAt, c.trialCost, c.lastUp = pr.before, 0, pr.cost, now
+		v.setLimits(pr.next)
+		return
 	}
 
 	if v.e.o.Hub.Pool.Behind(v.worker, now) {
@@ -370,7 +430,17 @@ func (v *Viewer) adapt(now int64) {
 		// newest raise that is undone.
 		raised = now-max(c.lastUp, c.trialAt) >= int64(wait) && now-c.lastCongested >= int64(wait)
 	}
+	extra := cost - sending(ds, current, audio)
 	switch {
+	case raised && extra > 0 && c.est != nil && c.est.HasFeedback() && v.padding(extra):
+		// Ask first. Padding at the rate of the difference goes out with
+		// the stream as it is; the raise follows only if the link takes it.
+		ask := probeFor
+		if c.ceiling == 0 && c.lastCongested == 0 {
+			ask = probeBrief
+		}
+		c.probe = &probe{before: current, next: next, cost: cost, until: now + int64(ask)}
+		c.lastUp = now
 	case raised:
 		c.trial, c.trialAt, c.trialCost, c.lastUp = current, 0, cost, now
 		v.setLimits(next)

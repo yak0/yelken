@@ -98,10 +98,18 @@ type Downtrack struct {
 	pidSeen bool
 	patched []byte // a payload copied in order to change its picture number
 
+	// Padding added after each frame while the controller is finding out
+	// whether the link has room for more: the rate asked for, when it was
+	// last paid out, and how many bytes are owed.
+	probeRate int
+	probeAt   int64
+	probeOwed int
+
 	Packets atomic.Uint64
 	Bytes   atomic.Uint64
 	Resent  atomic.Uint64
-	node    *Totals // the same counts for the whole node
+	Padded  atomic.Uint64 // bytes of padding sent to probe the link
+	node    *Totals       // the same counts for the whole node
 }
 
 // Totals counts what a node has sent to all of its viewers since it started.
@@ -109,6 +117,7 @@ type Totals struct {
 	Packets atomic.Uint64
 	Bytes   atomic.Uint64
 	Resent  atomic.Uint64
+	Padded  atomic.Uint64
 }
 
 // seqEntry remembers where an outgoing sequence number came from, so a NACK
@@ -125,6 +134,7 @@ type seqEntry struct {
 	resent   uint8
 	filled   bool
 	marker   bool // the marker bit as sent, which may differ from the source's
+	padding  bool // nothing came from the source: the number went out as padding
 }
 
 const srcRingSize = 512
@@ -557,7 +567,11 @@ func (d *Downtrack) sequence(p *media.Packet, svc bool) {
 
 	d.srcRing[seq%srcRingSize] = srcEntry{seq: seq, off: d.seqOff, state: srcDone}
 	if keeps(p, d.cur, d.tcur, svc) {
-		d.forwardAt(p, d.seqOff, d.endsPicture(p, svc), d.pidOff)
+		last := d.endsPicture(p, svc)
+		d.forwardAt(p, d.seqOff, last, d.pidOff)
+		if last && d.probeRate > 0 {
+			d.probe(p.Arrival)
+		}
 		return
 	}
 	d.seqOff-- // dropped: later packets close up the gap
@@ -577,11 +591,65 @@ func (d *Downtrack) endsPicture(p *media.Packet, svc bool) bool {
 	return p.Header.Marker || (svc && p.End && int(p.Spatial) == d.cur && (!d.rising || d.cur == d.target))
 }
 
+// SetProbe makes the stream carry extra padding, at about bps bits a
+// second, or stops it with 0. Padding is how the controller asks whether a
+// link has room for a higher layer without sending the layer: if the link
+// has none it is padding that is delayed or lost, which nobody sees.
+func (d *Downtrack) SetProbe(bps int) {
+	d.mu.Lock()
+	d.probeRate, d.probeAt, d.probeOwed = max(bps, 0), 0, 0
+	d.mu.Unlock()
+}
+
+// Flowing reports whether the stream is sending video right now, and so
+// could carry padding.
+func (d *Downtrack) Flowing(now int64) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.kind == hub.Video && d.src != nil && d.started && d.cur >= 0 && !d.held && now-d.lastAt < int64(time.Second)
+}
+
+const (
+	probeSize  = 255 // bytes of padding in a packet, the most RTP allows
+	probeBurst = 64  // padding packets after one frame, at most
+)
+
+// probe sends the padding owed since the last frame, after a frame's last
+// packet. Padding packets are numbered on like any others, so every source
+// packet after them moves up by as many.
+func (d *Downtrack) probe(now int64) {
+	if d.probeAt != 0 && now > d.probeAt {
+		d.probeOwed += int(int64(d.probeRate) / 8 * (now - d.probeAt) / int64(time.Second))
+	}
+	d.probeAt = now
+	d.probeOwed = min(d.probeOwed, probeBurst*(probeSize+rtpHeader))
+	for d.probeOwed >= probeSize+rtpHeader {
+		d.probeOwed -= probeSize + rtpHeader
+		d.seqOff++
+		d.padWith(d.lastSeq+1, probePadding[:])
+		d.Padded.Add(probeSize)
+		d.node.Padded.Add(probeSize)
+	}
+}
+
+// rtpHeader approximates the header a packet carries on the wire, for
+// working out how much padding makes up a bitrate.
+const rtpHeader = 20
+
+// probePadding is a full packet of RTP padding: zeros, then its own length.
+var probePadding = func() (b [probeSize]byte) { b[probeSize-1] = probeSize; return }()
+
 // pad sends an empty packet under an outgoing sequence number that was held
 // for a packet which will not be forwarded.
-func (d *Downtrack) pad(out uint16) {
+func (d *Downtrack) pad(out uint16) { d.padWith(out, padding[:]) }
+
+func (d *Downtrack) padWith(out uint16, body []byte) {
+	// Remembered like any packet sent, so that a viewer which did not get
+	// it and asks again is given it again. Some decoders will not start a
+	// frame while a number before it is missing.
+	d.seqMap[out%seqMapSize] = seqEntry{out: out, filled: true, padding: true}
 	d.scratch.Header = rtp.Header{Version: 2, Padding: true, SequenceNumber: out, Timestamp: d.lastTS}
-	d.scratch.Payload = padding[:]
+	d.scratch.Payload = body
 	if media.SeqNewer(out, d.lastSeq) {
 		// The number is used now. A run that restarted from an older
 		// lastSeq would send its first packet under this same number.
@@ -822,6 +890,12 @@ func (d *Downtrack) retransmit(out uint16) {
 		return
 	}
 	if e.resent >= resendMaxTries || now-e.resentAt < int64(resendMinGap) {
+		return
+	}
+	if e.padding {
+		tries := e.resent + 1
+		d.pad(out) // the smallest padding will do: it is the number that is wanted
+		e.resent, e.resentAt = tries, now
 		return
 	}
 	p := d.src.Lookup(int(e.layer), e.src, e.ssrc)
