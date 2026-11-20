@@ -949,6 +949,7 @@ type Stats struct {
 	SentPackets uint64 `json:"sent_packets"`
 	SentBytes   uint64 `json:"sent_bytes"`
 	Resent      uint64 `json:"resent_packets"`
+	Padding     uint64 `json:"padding_bytes"` // sent to find out whether viewers' links have room for more
 
 	Downstreams int `json:"relay_downstreams"` // nodes pulling from this one
 	Links       int `json:"relay_links"`       // relay connections into this node, one per node per channel
@@ -972,6 +973,7 @@ func (n *Node) Stats() Stats {
 		Channels: []ChannelStats{},
 	}
 	s.SentPackets, s.SentBytes, s.Resent = n.egress.Sent.Packets.Load(), n.egress.Sent.Bytes.Load(), n.egress.Sent.Resent.Load()
+	s.Padding = n.egress.Sent.Padded.Load()
 	s.EstimatorOveruses, s.EstimatorLossy = rtc.LightOveruses.Load(), rtc.LightLossy.Load()
 	s.Downstreams, s.Links = n.relay.Downstreams(), n.relay.Links()
 	n.mu.Lock()
@@ -1034,6 +1036,7 @@ func (n *Node) metrics(w http.ResponseWriter, _ *http.Request) {
 		{"yelken_sent_packets_total", "counter", "RTP packets sent to viewers.", float64(s.SentPackets)},
 		{"yelken_sent_bytes_total", "counter", "RTP payload bytes sent to viewers.", float64(s.SentBytes)},
 		{"yelken_resent_packets_total", "counter", "RTP packets resent to viewers on request.", float64(s.Resent)},
+		{"yelken_padding_bytes_total", "counter", "Padding sent to viewers to probe their links.", float64(s.Padding)},
 		{"yelken_dropped_packets_total", "counter", "Packets fan-out workers were too far behind to send. Rising means the node is overloaded.", float64(s.Dropped)},
 		{"yelken_process_cpu_seconds_total", "counter", "CPU time used by the process.", s.CPUSeconds},
 		{"yelken_process_heap_bytes", "gauge", "Heap in use by the process.", s.HeapMB * (1 << 20)},
