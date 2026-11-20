@@ -644,6 +644,7 @@ type Stats struct {
 	Resent      uint64 `json:"resent_packets"`
 
 	Downstreams int `json:"relay_downstreams"` // nodes pulling from this one
+	Links       int `json:"relay_links"`       // relay connections into this node, one per node per channel
 	Pulling     int `json:"relay_pulling"`     // channels this node pulls from upstream
 
 	// What the lightweight estimators, if in use, have concluded so far.
@@ -665,7 +666,7 @@ func (n *Node) Stats() Stats {
 	}
 	s.SentPackets, s.SentBytes, s.Resent = n.egress.Sent.Packets.Load(), n.egress.Sent.Bytes.Load(), n.egress.Sent.Resent.Load()
 	s.EstimatorOveruses, s.EstimatorLossy = rtc.LightOveruses.Load(), rtc.LightLossy.Load()
-	s.Downstreams = n.relay.Downstreams()
+	s.Downstreams, s.Links = n.relay.Downstreams(), n.relay.Links()
 	n.mu.Lock()
 	for _, p := range n.pullers {
 		if p.connected.Load() {
@@ -717,6 +718,7 @@ func (n *Node) metrics(w http.ResponseWriter, _ *http.Request) {
 		{"yelken_channels", "gauge", "Channels this node currently carries.", float64(channels)},
 		{"yelken_draining", "gauge", "1 while the node is being drained.", flag(s.Draining)},
 		{"yelken_relay_downstreams", "gauge", "Nodes pulling channels from this node.", float64(s.Downstreams)},
+		{"yelken_relay_links", "gauge", "Relay connections into this node, one per node per channel.", float64(s.Links)},
 		{"yelken_relay_pulling", "gauge", "Channels this node pulls from an upstream node.", float64(s.Pulling)},
 		{"yelken_sent_packets_total", "counter", "RTP packets sent to viewers.", float64(s.SentPackets)},
 		{"yelken_sent_bytes_total", "counter", "RTP payload bytes sent to viewers.", float64(s.SentBytes)},

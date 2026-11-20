@@ -35,7 +35,7 @@ type Server struct {
 	secret string
 
 	mu    sync.Mutex
-	conns map[net.Conn]struct{}
+	conns map[net.Conn]string // the peer's node id once it has proved itself, "" before
 }
 
 // NewServer serves the relay on ln, which it wraps in TLS.
@@ -45,7 +45,7 @@ func NewServer(h *hub.Hub, mux *Mux, ln net.Listener, secret string) (*Server, e
 		return nil, err
 	}
 	ln = tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13})
-	return &Server{hub: h, mux: mux, ln: ln, secret: secret, conns: map[net.Conn]struct{}{}}, nil
+	return &Server{hub: h, mux: mux, ln: ln, secret: secret, conns: map[net.Conn]string{}}, nil
 }
 
 func (s *Server) Serve() {
@@ -60,7 +60,7 @@ func (s *Server) Serve() {
 			conn.Close()
 			continue
 		}
-		s.conns[conn] = struct{}{}
+		s.conns[conn] = ""
 		s.mu.Unlock()
 		go func() {
 			s.handle(conn)
@@ -72,11 +72,32 @@ func (s *Server) Serve() {
 	}
 }
 
-// Downstreams is the number of nodes connected to this one's relay.
+// Downstreams is the number of distinct nodes pulling from this one. A node
+// opens one connection per channel, so connections are not what to count:
+// an origin with a hundred channels and two edges feeds two nodes.
 func (s *Server) Downstreams() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.conns)
+	peers := map[string]struct{}{}
+	for _, id := range s.conns {
+		if id != "" {
+			peers[id] = struct{}{}
+		}
+	}
+	return len(peers)
+}
+
+// Links is the number of relay connections, one per node per channel.
+func (s *Server) Links() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, id := range s.conns {
+		if id != "" {
+			n++
+		}
+	}
+	return n
 }
 
 // DropPeers disconnects every downstream node but keeps serving, which is
@@ -159,6 +180,13 @@ func (s *Server) handle(conn net.Conn) {
 		return
 	}
 	gate.N = math.MaxInt64
+	peer := hello.Node
+	if peer == "" {
+		peer = conn.RemoteAddr().String()
+	}
+	s.mu.Lock()
+	s.conns[conn] = peer
+	s.mu.Unlock()
 	d.session = hello.Session
 	if !s.mux.register(d.session, d) {
 		d.send(message{T: msgError, Error: "session in use"})

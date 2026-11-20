@@ -51,16 +51,19 @@ func TestPickOrigin(t *testing.T) {
 		{ID: "o3", Origin: true, Region: "us", Publishers: 1, Draining: true},
 		{ID: "e1", Edge: true},
 	}
-	if n, _ := PickOrigin(nodes, "o1", "us"); n.ID != "o1" {
+	if n, _ := PickOrigin(nodes, nil, "o1", "us"); n.ID != "o1" {
 		t.Errorf("owner must win so all publishers meet on one origin; got %q", n.ID)
 	}
-	if n, _ := PickOrigin(nodes, "", ""); n.ID != "o2" {
+	if n, _ := PickOrigin(nodes, nil, "", ""); n.ID != "o2" {
 		t.Errorf("want the least busy origin that is not draining; got %q", n.ID)
 	}
-	if n, _ := PickOrigin(nodes, "", "eu"); n.ID != "o1" {
+	if n, _ := PickOrigin(nodes, nil, "", "eu"); n.ID != "o1" {
 		t.Errorf("want the origin in the publisher's region; got %q", n.ID)
 	}
-	if n, _ := PickOrigin(nodes, "gone", ""); n.ID != "o2" {
+	if n, _ := PickOrigin(nodes, map[string]int{"o2": 10}, "", ""); n.ID != "o1" {
+		t.Errorf("publishers already sent to an origin this second must count as its load; got %q", n.ID)
+	}
+	if n, _ := PickOrigin(nodes, nil, "gone", ""); n.ID != "o2" {
 		t.Errorf("a dead owner must be ignored; got %q", n.ID)
 	}
 }

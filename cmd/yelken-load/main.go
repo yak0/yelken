@@ -59,7 +59,8 @@ func main() {
 	var (
 		node       = flag.String("node", "http://127.0.0.1:8080", "base URL of the node or router under test")
 		channel    = flag.String("channel", "load", "channel name")
-		publishers = flag.Int("publishers", 1, "synthetic publishers to start")
+		publishers = flag.Int("publishers", 1, "synthetic publishers to start on each channel")
+		channels   = flag.Int("channels", 1, "channels to spread publishers and viewers over")
 		ratesFlag  = flag.String("rates", "150000,500000,1500000", "bits per second of each simulcast layer, lowest first")
 		stepsFlag  = flag.String("steps", "250,500,1000,1500,2000", "viewer counts to measure at")
 		ramp       = flag.Int("ramp", 100, "viewers to connect per second")
@@ -80,8 +81,14 @@ func main() {
 	api := synth.API(strings.Contains(*node, "127.0.0.1") || strings.Contains(*node, "localhost"))
 	current.Store(&window{})
 
-	for i := 0; i < *publishers; i++ {
-		url := fmt.Sprintf("%s/whip/%s?publisher=pub%d&token=%s", *node, *channel, i, *token)
+	name := func(c int) string {
+		if *channels == 1 {
+			return *channel
+		}
+		return fmt.Sprintf("%s-%d", *channel, c)
+	}
+	for i := 0; i < *publishers**channels; i++ {
+		url := fmt.Sprintf("%s/whip/%s?publisher=pub%d&token=%s", *node, name(i%*channels), i / *channels, *token)
 		p, err := synth.StartPublisher(api, url, rates)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "publisher:", err)
@@ -103,22 +110,23 @@ func main() {
 			}
 		}()
 	}
-	fmt.Printf("%d publisher(s), layers %v bit/s; a viewer on the top layers receives about %.1f Mbit/s\n\n",
-		*publishers, rates, float64(*publishers*(rates[len(rates)-1]+40_000))/1e6)
+	fmt.Printf("%d channel(s), %d publisher(s) each, layers %v bit/s; a viewer on the top layers receives about %.1f Mbit/s\n\n",
+		*channels, *publishers, rates, float64(*publishers*(rates[len(rates)-1]+40_000))/1e6)
 	time.Sleep(2 * time.Second)
 
 	fmt.Println("viewers  node    gen     sent    loss   latency ms     stalls  top     resent  worker  heap  gorou-")
 	fmt.Println("         cores   cores   Mbit/s  %      p50  p99  max  /min    layer%  /s      drops   MB    tines")
-	whep := fmt.Sprintf("%s/whep/%s?token=%s", *node, *channel, *token)
+	whep := func(i int) string { return fmt.Sprintf("%s/whep/%s?token=%s", *node, name(i%*channels), *token) }
 	sem := make(chan struct{}, 48)
 	have := 0
 	for _, target := range steps {
 		gap := time.Second / time.Duration(*ramp)
 		for ; have < target; have++ {
 			sem <- struct{}{}
+			url := whep(have)
 			go func() {
 				defer func() { <-sem }()
-				if err := startViewer(api, whep, *publishers); err != nil {
+				if err := startViewer(api, url, *publishers); err != nil {
 					failed.Add(1)
 				}
 			}()

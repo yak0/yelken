@@ -26,8 +26,8 @@ type Router struct {
 	mu       sync.Mutex
 	nodes    []registry.NodeInfo
 	cachedAt time.Time
-	// pending counts viewers sent to each node since the last registry
-	// refresh. Without it a burst of joins would all land on whichever edge
+	// pending counts sessions sent to each node since the last registry
+	// refresh. Without it a burst of joins would all land on whichever node
 	// looked emptiest in the last heartbeat.
 	pending map[string]int
 }
@@ -103,13 +103,18 @@ func (rt *Router) handleWHIP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid channel name", http.StatusBadRequest)
 		return
 	}
-	nodes, _ := rt.snapshot(r.Context())
+	nodes, pending := rt.snapshot(r.Context())
 	owner, _, _ := rt.reg.ChannelOwner(r.Context(), channel)
-	n, ok := PickOrigin(nodes, owner, r.URL.Query().Get("region"))
+	n, ok := PickOrigin(nodes, pending, owner, r.URL.Query().Get("region"))
 	if !ok {
 		w.Header().Set("Retry-After", "2")
 		http.Error(w, "no origin available", http.StatusServiceUnavailable)
 		return
+	}
+	if n.ID != owner {
+		rt.mu.Lock()
+		rt.pending[n.ID]++
+		rt.mu.Unlock()
 	}
 	redirect(w, r, n)
 }
@@ -162,9 +167,9 @@ func PickEdge(nodes []registry.NodeInfo, pending map[string]int, channel, region
 // PickOrigin chooses the origin for a publisher. Every publisher of a channel
 // must reach the same origin, so a live owner always wins; otherwise the
 // least busy origin is chosen, preferring the publisher's region.
-func PickOrigin(nodes []registry.NodeInfo, owner, region string) (registry.NodeInfo, bool) {
+func PickOrigin(nodes []registry.NodeInfo, pending map[string]int, owner, region string) (registry.NodeInfo, bool) {
 	var best registry.NodeInfo
-	bestScore, found := -1, false
+	bestScore, bestLoad, found := -1, 0, false
 	for _, n := range nodes {
 		if !n.Origin {
 			continue
@@ -179,8 +184,12 @@ func PickOrigin(nodes []registry.NodeInfo, owner, region string) (registry.NodeI
 		if region != "" && n.Region == region {
 			score = 1
 		}
-		if !found || score > bestScore || (score == bestScore && n.Publishers < best.Publishers) {
-			best, bestScore, found = n, score, true
+		// Publishers sent there since the last registry refresh count too,
+		// or a hundred channels starting at once would all land on the
+		// origin that looked emptiest a second ago.
+		load := n.Publishers + pending[n.ID]
+		if !found || score > bestScore || (score == bestScore && load < bestLoad) {
+			best, bestScore, bestLoad, found = n, score, load, true
 		}
 	}
 	return best, found

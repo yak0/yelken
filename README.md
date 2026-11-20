@@ -80,7 +80,8 @@ key derived from the same session.
 is in another region, it first looks for a node in its own region that
 already carries the channel, so that one node per region holds the
 long-distance link and the rest feed off it. And if the origin is already
-feeding as many nodes as it should (`-relay-fanout`, 16 by default), new edges
+feeding as many nodes as it should (`-relay-fanout`, 16 by default; nodes, not
+connections, since a node opens one connection per channel), new edges
 pull from an edge instead, so no node's relay work grows without bound. Trees
 are at most two links deep, which with the default fan-out is 272 edges per
 channel; a node only pulls from nodes
@@ -361,6 +362,13 @@ dropped on the way down.
 With five publishers on the channel, which is the case this was built for,
 400 viewers each took five videos on the top layer: 3.0 Gbit/s, no loss, 3 ms
 median and 18 ms 99th-percentile latency, on 3.3 of the six cores.
+
+With many small channels instead of one large one, the Compose cluster carried
+100 channels and 500 viewers with nothing lost. The router sent each channel's
+viewers to the edge already carrying it, so each edge pulled about half the
+channels, and split the publishers evenly between the two origins. (The first
+run put all hundred on one origin, and that origin used a gigabyte of memory;
+both are fixed.)
 
 With `-estimator light` (below) the same six cores carried 2000 viewers
 cleanly, 3.0 Gbit/s on 4.5 cores, and at 2500 kept 91% of viewers on the top

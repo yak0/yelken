@@ -44,10 +44,13 @@ type Source interface {
 }
 
 const (
-	layerTimeout     = 2 * time.Second
-	keyframeMinGap   = 500 * time.Millisecond
-	upgradeMinGap    = 2 * time.Second
-	videoHistorySize = 1024
+	layerTimeout   = 2 * time.Second
+	keyframeMinGap = 500 * time.Millisecond
+	upgradeMinGap  = 2 * time.Second
+	// A viewer can only ask for the last 512 packets it was sent, and a
+	// downstream node gives up on a packet after half a second, so a longer
+	// history is memory spent on packets nobody can request.
+	videoHistorySize = 512
 	audioHistorySize = 256
 )
 
