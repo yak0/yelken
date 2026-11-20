@@ -147,6 +147,34 @@ lowest first; an encoder that lists them highest first must add
 `?layers=high-first` to its WHIP URL, since nothing in the offer tells the two
 apart.
 
+**Frame rate is a quality step too** (`internal/egress/downtrack.go`).
+Browsers split each VP8 or VP9 layer into three frame-rate tiers: a quarter
+of the frames that everything else depends on, a quarter that double the
+rate, and a half that double it again. Dropping the top tier halves the
+frame rate and saves about two fifths of the bits. So the ladder a viewer
+climbs has nine rungs, each layer at each frame rate, ordered by layer: the
+top layer at half its frame rate ranks above the middle layer whole. A link
+that carries the middle layer's 400 kbit/s at half rate and not whole gets
+that, where it used to get the lowest layer. A viewer can also ask for
+fewer frames itself (`{"type":"layer","slot":0,"max":2,"tiers":1}`), which
+suits a small tile on a page.
+
+Tiers are dropped at any frame and picked up again only where the bitstream
+says nothing earlier is needed. VP8 numbers its frames and a decoder that
+finds a number missing waits for it, so when frames are dropped the numbers
+that follow are closed up, in a copy of the payload made only for viewers
+who are not getting every frame. Chrome sends tiers for VP8 simulcast as it
+comes, and for VP9 where a `scalabilityMode` asks for them; H.264 has none,
+and AV1's are in a header extension the node does not read. `/stats` shows
+the bytes per tier of every layer (`tier_bytes`).
+
+One thing learned the hard way: the node used to offer the dependency
+descriptor header extension for every codec, because Chrome will not send
+VP9 or AV1 simulcast without it. Offered for VP8 it made Chrome move the
+frame number and the tier out of the payload and into the extension,
+leaving the node, which reads the payload, a stream with no tiers at all.
+It is now offered for VP9 and AV1 only.
+
 **Scalable video (VP9 SVC).** A publisher can instead send one VP9 stream
 with its spatial layers inside it (`scalabilityMode: 'L3T3_KEY'` in a browser,
 on a cluster started with `-video-codec vp9`). The node reads each packet's
@@ -183,13 +211,28 @@ Going up is a trial. A viewer whose link has given no trouble for a minute,
 or ever, is tried on everything at once: most links carry the top layer, and
 climbing to it a step at a time costs a keyframe's wait per step, at every
 join and after every failover. A viewer with a level it is known to fail at
-is raised one stream, one layer. Either way the raise is watched for four
+is raised one stream, one rung. Either way the raise is watched for four
 seconds from the moment the higher layer starts to flow. If congestion follows, the
 viewer goes back to exactly where it was, the path is left two seconds to
 drain, and the wait before that level is tried again doubles, from two
 seconds up to two minutes. The wait belongs to the level that failed.
 Climbing back to a lower one does not reset it, or a link that carries the
-middle layer and not the top would go round the same loop for ever. With
+middle layer and not the top would go round the same loop for ever.
+
+A viewer whose own link has shown congestion in the last ten minutes is
+asked before it is raised. For a second its stream carries padding making
+up the difference between what it gets and what the raise would cost. If
+the link takes it, the raise goes ahead; if not, that counts against the
+level like a failed trial, and nothing the viewer could see has changed. On
+a link that fits the middle layer and not the top, a viewer used to be
+switched to the top and back three or four times in twenty-four seconds;
+with probes it is never switched at all. Probes are kept for those viewers
+because they are not cheap for the node: RTP padding comes in packets of at
+most 255 bytes, so making up a layer's bitrate takes four or five times the
+packets the layer itself would. When every viewer was probed on joining, a
+load test that had been clean at 1500 viewers overloaded the node. Viewers
+brought down because the node was busy are not probed on the way back
+either. `/stats` and `/metrics` count the padding sent. With
 several publishers, layers rise evenly: the stream on the lowest layer is
 raised first. If the link cannot carry even the lowest
 layer of every video, videos are paused from the last slot backwards, never
@@ -456,6 +499,13 @@ front of them. `Dockerfile` builds a small image with both binaries.
   the viewer stays on the middle layer, tries the top at lengthening
   intervals and never falls through to the lowest
 - a publisher dropping its top layer and bringing it back
+- frame-rate tiers: a VP8 stream at full, half and quarter rate with
+  sequence and picture numbers that never skip, across the wrap of the
+  picture number, climbing back a tier at a time, with packets arriving
+  late; and end to end, a link that fits the middle layer only at a reduced
+  frame rate, where the viewer gets exactly that with no number missing
+- padding probes: padding numbered into a stream after each frame, a late
+  packet from before it keeping its number, and padding asked for again
 - black keyframes when a publisher leaves, continuing the stream's
   numbering, with the next publisher carrying on after them
 - a retransmission request for a packet the worker dropped
@@ -481,6 +531,16 @@ seconds. Also Chrome publishing VP9 `L3T3_KEY`: the origin saw three spatial
 layers in the one stream, and the viewer's decoded size followed the layer it
 was sent (320×180, 640×360, 1280×720) with playback never stopping. Chrome
 has not been tried on a constrained link.
+
+Frame-rate tiers were checked the same way, since the question is whether a
+real decoder accepts a stream with frames taken out. Through an edge, a
+viewer asking for fewer frames got VP8 at 1280 wide at 30, 15 and 7.5 frames
+a second (1475, 887 and 593 kbit/s), then 30 again, with every frame received
+decoded, nothing frozen and no keyframe asked for. The same held for VP9
+simulcast and for VP9 SVC (`L3T3_KEY`), where it was combined with a change
+of spatial layer. Padding probes cannot be provoked from a browser on
+loopback; what was checked is that Chrome plays an H.264 stream with
+padding packets in it, which it did from the first half second.
 
 ### What a review found
 
@@ -691,9 +751,12 @@ loopback latency and loss.
 
 These are known gaps, roughly in the order they matter:
 
-- **Smoother upgrades.** A trial of a layer that does not fit costs the
-  viewer a second or so of delay or loss before it is undone. Probing with
-  padding before switching, as LiveKit does, would avoid that.
+- **A viewer's first failed raise is still a real one.** Probing starts
+  after a link has shown its limit, so a viewer on a poor link is tried on
+  the top layer once, on joining, and sees a second or so of trouble before
+  it is undone. Probing everyone would avoid that and costs too much in
+  packets; padding on a retransmission stream, which can be full-size,
+  would make it affordable, and needs RTX negotiated with viewers.
 - **Left from the comparison with LiveKit.** VP8 picture numbers are not rewritten
   across layer switches, which Chrome tolerates because every switch is at a
   keyframe. Retransmissions to viewers go out as plain duplicates rather
@@ -704,10 +767,12 @@ These are known gaps, roughly in the order they matter:
   wants. A publisher whose encoder restarts and counts sequence numbers from
   an earlier point on the same stream is not followed until it passes where
   it was.
-- **More of SVC.** Only VP9 spatial layers are selected. Temporal layers are
-  always forwarded whole, so frame rate is never traded for bitrate. AV1 SVC
-  is not supported: it needs the dependency descriptor header extension
-  parsed and rewritten. A late first packet of the layer a viewer is
+- **More of SVC.** AV1's layers, spatial and temporal, are not read: they
+  are described in the dependency descriptor header extension, which would
+  have to be parsed. So AV1 has no frame-rate tiers and no SVC here. A VP8
+  frame that is kept but arrives after later frames have gone out can be
+  given a number one too high, when whether the frame before it would be
+  dropped was not yet known; the decoder then gives up on that one frame. A late first packet of the layer a viewer is
   climbing to forfeits that keyframe, and the viewer waits for the next. The
   first viewer of a scalable track that nobody was watching starts on its
   lowest layer and climbs at the next keyframe.
