@@ -657,6 +657,25 @@ func TestViewerOverIPv6(t *testing.T) {
 	} else {
 		probe.Close()
 	}
+	// The test's client has to be able to gather an IPv6 candidate of its
+	// own. In a default Docker container it cannot, though the node there
+	// serves IPv6 all the same.
+	trial, err := synth.APIOver(false, webrtc.NetworkTypeUDP6).NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	trial.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly})
+	_, err = offerFor(trial)
+	local := 0
+	for _, s := range trial.GetStats() {
+		if _, ok := s.(webrtc.ICECandidateStats); ok {
+			local++
+		}
+	}
+	trial.Close()
+	if err != nil || local == 0 {
+		t.Skip("the test client cannot gather an IPv6 candidate on this machine")
+	}
 	c := newCluster(t)
 	c.start("node-1", true, true, func(cfg *node.Config) { cfg.RTC.IPv6 = true })
 	c.publish("six", "alice", 1)

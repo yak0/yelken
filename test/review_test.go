@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -193,5 +194,53 @@ func TestOneSlotViewerSeesWhoeverIsThere(t *testing.T) {
 	eventually(t, 5*time.Second, "the newcomer in its channel position for a wider viewer", func() bool {
 		s, ok := wide.slot("new")
 		return ok && s.Slot == 1
+	})
+}
+
+// Nodes started the way they are in production listen for the relay on the
+// wildcard address, where an IPv4 peer shows up under an IPv4-mapped IPv6
+// address. A check on a datagram's source address once dropped every media
+// packet on such a socket while everything else about the link looked
+// healthy; the tests, which all bound 127.0.0.1, never saw it.
+func TestRelayOnWildcardAddress(t *testing.T) {
+	c := newCluster(t)
+	wild := func(cfg *node.Config) { cfg.RelayAddr = ":0" }
+	c.start("origin-1", true, false, wild)
+	edge := c.start("edge-1", false, true, wild)
+	c.publish("wild", "alice", 1)
+	v, err := startViewer(t, edge.URL()+"/whep/wild", 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(v.Close)
+	eventually(t, 8*time.Second, "video across a relay bound to the wildcard address", func() bool {
+		n, _, _ := v.video("alice").snapshot(0)
+		return n > 20
+	})
+}
+
+// With IPv6 switched on and the media port bound to the wildcard address,
+// IPv4 viewers must still get through. The two families are served by
+// separate sockets, and handing an IPv4 client to the IPv6 ones silences it.
+func TestIPv4StillWorksWithIPv6On(t *testing.T) {
+	if probe, err := net.ListenPacket("udp6", "[::]:0"); err != nil {
+		t.Skip("no IPv6 on this machine")
+	} else {
+		probe.Close()
+	}
+	c := newCluster(t)
+	n := c.start("node-1", true, true, func(cfg *node.Config) {
+		cfg.RTC.BindIP = "" // the wildcard, as a node is normally run
+		cfg.RTC.IPv6 = true
+	})
+	c.publish("both", "alice", 1)
+	v, err := startViewer(t, n.URL()+"/whep/both", 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(v.Close)
+	eventually(t, 8*time.Second, "video over IPv4 on a node that also serves IPv6", func() bool {
+		count, _, _ := v.video("alice").snapshot(0)
+		return count > 20
 	})
 }

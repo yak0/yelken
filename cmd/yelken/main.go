@@ -142,7 +142,9 @@ func main() {
 	sig := make(chan os.Signal, 2)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	var gone <-chan struct{}
-	if n != nil {
+	if n != nil && !has["router"] {
+		// With a router in the same process there is still something to
+		// serve after the node has drained, so only a signal ends it.
 		gone = n.Done()
 	}
 	select {

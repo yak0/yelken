@@ -249,6 +249,19 @@ func (c *Client) handleControl(m message) {
 	for _, t := range added {
 		c.ch.AddTrack(t)
 	}
+	// Close may have run while the tracks were being added, after it had
+	// already removed what it knew of. Anything added since is ours to
+	// take away again.
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		for _, t := range added {
+			c.ids.Delete(t)
+			c.ch.RemoveTrack(t)
+		}
+		return
+	}
 	for _, t := range removed {
 		c.ids.Delete(t)
 		c.ch.RemoveTrack(t)
@@ -287,8 +300,14 @@ func (c *Client) loop() {
 	}
 }
 
-func (c *Client) handleDatagram(typ byte, body []byte, from netip.AddrPort) {
-	if typ != dgMedia || from != c.upstream {
+func (c *Client) handleDatagram(typ byte, body []byte, _ netip.AddrPort) {
+	// Where a datagram claims to come from is not checked: the seal and
+	// the replay window are what make it trustworthy. A check on the
+	// source address was tried and dropped every datagram on a socket bound
+	// to the wildcard address, where IPv4 senders show up as IPv4-mapped
+	// IPv6 addresses, and would also fail an upstream with several
+	// addresses that answers from another one.
+	if typ != dgMedia {
 		return
 	}
 	body, _, err := c.seal.open(typ, c.session, body)

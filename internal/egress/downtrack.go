@@ -353,7 +353,10 @@ func (d *Downtrack) svcPacket(p *media.Packet) {
 		// the stream, not the one being forwarded now: its picture's other
 		// packets were kept or dropped by that rule.
 		if int(p.Spatial) <= int(e.limit) {
-			d.forwardAt(p, e.off, p.Header.Marker || (p.End && int(p.Spatial) == int(e.limit)))
+			// The end-of-picture mark is only added if the layer in force
+			// has not changed since: if the stream climbed within that
+			// picture, more of the picture follows this packet.
+			d.forwardAt(p, e.off, p.Header.Marker || (p.End && int(p.Spatial) == int(e.limit) && int(e.limit) == d.cur && !d.rising))
 		} else {
 			d.pad(seq + e.off)
 		}

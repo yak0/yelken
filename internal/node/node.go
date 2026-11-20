@@ -13,7 +13,9 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/url"
 	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -161,6 +163,21 @@ func Start(cfg Config) (*Node, error) {
 	}
 	if cfg.RelayAdvertise == "" {
 		cfg.RelayAdvertise = relayLn.Addr().String()
+		if tcp, ok := relayLn.Addr().(*net.TCPAddr); ok && tcp.IP.IsUnspecified() {
+			// Listening on every address says nothing about which one
+			// other nodes should dial. The host in the public URL is the
+			// best guess; failing that, only this machine can reach it.
+			host := "127.0.0.1"
+			if u, err := url.Parse(cfg.PublicURL); err == nil && u.Hostname() != "" && net.ParseIP(u.Hostname()) != nil && !net.ParseIP(u.Hostname()).IsUnspecified() {
+				host = u.Hostname()
+			} else if err == nil && u.Hostname() != "" && net.ParseIP(u.Hostname()) == nil {
+				host = u.Hostname()
+			}
+			cfg.RelayAdvertise = net.JoinHostPort(host, strconv.Itoa(tcp.Port))
+			if host == "127.0.0.1" {
+				slog.Warn("no -relay-advertise given: other machines cannot pull from this node", "advertising", cfg.RelayAdvertise)
+			}
+		}
 	}
 
 	n := &Node{cfg: cfg, engine: engine, pullers: map[*hub.Channel]*puller{}, done: make(chan struct{})}
@@ -399,6 +416,15 @@ func (n *Node) beat() {
 			if err != nil || owner == n.cfg.ID {
 				return
 			}
+			// If the owner itself is gone from the registry, its claim is
+			// only waiting to expire. Publishers taken on in that moment
+			// are the channel's future, not strays.
+			octx, ocancel := context.WithTimeout(n.ctx, n.cfg.Heartbeat)
+			_, alive, oerr := n.cfg.Registry.Node(octx, owner)
+			ocancel()
+			if oerr != nil || !alive {
+				return
+			}
 			// Another origin holds the channel. That can happen when the
 			// registry was unreachable and both took publishers. Edges only
 			// follow the registered owner, so the publishers here are
@@ -592,7 +618,10 @@ func (n *Node) follow(ctx context.Context, c *hub.Channel, client *relay.Client,
 				// when every edge reconnects at once after a failover, move
 				// to a relay. The check comes at a random moment so that
 				// the edges do not all leave together.
-				if time.Now().After(rebalanceAt) {
+				// A node that others pull from stays put: moving it would
+				// push them a level deeper than the tree allows and cut
+				// their picture too.
+				if time.Now().After(rebalanceAt) && n.relay.Downstreams() == 0 {
 					rebalanceAt = time.Now().Add(rebalanceEvery/2 + rand.N(rebalanceEvery))
 					if up, ok, err := n.cfg.Registry.Node(ctx, owner); err == nil && ok {
 						if _, found := n.nearbyRelay(ctx, c.Name, up); found && up.Downstreams > n.cfg.RelayFanout {

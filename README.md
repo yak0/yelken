@@ -276,7 +276,9 @@ yelken -roles edge -id edge-1 -region eu -redis redis://10.0.0.5:6379 \
 Clients use the router's `/whip/<channel>?publisher=<name>` and
 `/whep/<channel>`; add `&region=eu` to prefer a region. Each node needs one
 UDP port open for WebRTC (`-rtc-udp`, default 7882) and one port, TCP and UDP,
-reachable by other nodes for the relay (`-relay`, default 7000).
+reachable by other nodes for the relay (`-relay`, default 7000). Say how other
+nodes reach it with `-relay-advertise`; left out, the node guesses from
+`-public-url`, and with neither it advertises 127.0.0.1 and warns.
 
 Every node must use the same `-video-codec` (default `vp8`), `-secret` and
 `-auth-secret`. A page served over HTTPS can only reach WHIP and WHEP over
@@ -346,7 +348,9 @@ front of them. `Dockerfile` builds a small image with both binaries.
   number, for audio, simulcast and scalable video, with NACKs answered
   throughout
 - the light estimator across a wrap of the viewer's 24-bit feedback clock
-- viewers over IPv6, and a publisher that lists its layers highest first
+- viewers over IPv6, IPv4 viewers on a node that also serves IPv6, and a
+  publisher that lists its layers highest first
+- a relay bound to the wildcard address, as in production
 
 Six fuzzers cover the RTP and VP9 parsers, the token verifier, the relay
 datagram handlers and the SDP readers. Fuzzing the token verifier found two
@@ -376,6 +380,18 @@ with no admin token set, anyone could drain a node; a termination signal
 after an admin drain exited without waiting for it; and the light estimator
 stopped measuring delay for good once the viewer's 24-bit clock wrapped,
 which happens every twelve days.
+
+The fixes were then reviewed too, which was as well. One of them, a check
+that relay media comes from the address that was dialled, had silently
+broken every relay link on a node started the normal way: bound to the
+wildcard address, a socket reports IPv4 senders under IPv4-mapped IPv6
+addresses, which never equal the address dialled. Control traffic still
+flowed and the link looked healthy while every media packet was discarded.
+The tests, which all bound 127.0.0.1, passed. The reviewer found it by
+reading; the cluster test in Docker found it at the same time by showing no
+viewer receiving anything. The check is gone (the seal and the replay window
+are what make a datagram trustworthy) and a test now binds the relay the way
+production does.
 
 `.github/workflows/ci.yml` runs all of it. It has not been run, as the
 repository has no remote yet.
@@ -437,6 +453,13 @@ both are fixed.)
 With `-estimator light` (below) the same six cores carried 2000 viewers
 cleanly, 3.0 Gbit/s on 4.5 cores, and at 2500 kept 91% of viewers on the top
 layer with 0.5% loss, by which point the generator had run out of CPU too.
+
+A steady audience held for a long time is its own test (`scripts/soak-docker.sh`).
+300 viewers for six minutes: every viewer receiving in every one of the 360
+seconds, no loss, nothing dropped. And one Chrome viewer left watching for
+eleven minutes decoded every frame, with the top layer past 119,000 packets.
+Before the fix described under "What a review found", both would have failed
+a few minutes in.
 
 What the load tests changed:
 

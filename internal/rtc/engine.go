@@ -131,9 +131,14 @@ func New(cfg Config) (*Engine, error) {
 	if conn6 == nil {
 		se.SetICEUDPMux(webrtc.NewICEUDPMux(nil, conn))
 	} else {
+		// The order matters. Bound to the wildcard address, the IPv6 mux
+		// reports the machine's IPv4 addresses as its own too, and where
+		// two muxes claim an address the later one gets it. IPv4 must
+		// come last, or IPv4 clients would be handed to sockets that only
+		// speak IPv6.
 		se.SetICEUDPMux(ice.NewMultiUDPMuxDefault(
-			ice.NewUDPMuxDefault(ice.UDPMuxParams{UDPConn: conn}),
 			ice.NewUDPMuxDefault(ice.UDPMuxParams{UDPConn: conn6}),
+			ice.NewUDPMuxDefault(ice.UDPMuxParams{UDPConn: conn}),
 		))
 	}
 	networks := []webrtc.NetworkType{webrtc.NetworkTypeUDP4}

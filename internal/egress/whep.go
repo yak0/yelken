@@ -11,7 +11,6 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/pion/sdp/v3"
@@ -24,10 +23,10 @@ import (
 )
 
 const (
-	connectTimeout = 20 * time.Second
-	messageGap     = 100 * time.Millisecond
-	maxBuffered    = 64 << 10
-	tickEvery      = 250 * time.Millisecond
+	connectTimeout    = 20 * time.Second
+	messagesPerSecond = 20
+	maxBuffered       = 64 << 10
+	tickEvery         = 250 * time.Millisecond
 )
 
 type Options struct {
@@ -119,15 +118,15 @@ type Viewer struct {
 	stop   chan struct{}
 	ctl    control // touched only by the run goroutine
 
-	lastMessage atomic.Int64
-
-	mu          sync.Mutex
-	dc          *webrtc.DataChannel
-	connected   bool
-	connectedAt int64
-	route       netip.AddrPort // the address pinned to this viewer's worker socket
-	closed      bool
-	lastState   string
+	mu            sync.Mutex
+	dc            *webrtc.DataChannel
+	messagesSince int64
+	messages      int
+	connected     bool
+	connectedAt   int64
+	route         netip.AddrPort // the address pinned to this viewer's worker socket
+	closed        bool
+	lastState     string
 }
 
 func (e *Egress) HandlePost(w http.ResponseWriter, r *http.Request) {
@@ -569,8 +568,17 @@ func (v *Viewer) onMessage(data []byte) {
 	}
 	// A person changes quality a few times a minute. Anything faster is a
 	// client trying to keep this viewer's loop busy.
+	// A page setting several slots at once sends a few together, so it is
+	// a budget per second rather than a gap between messages.
 	now := time.Now().UnixNano()
-	if last := v.lastMessage.Swap(now); now-last < int64(messageGap) {
+	v.mu.Lock()
+	if now-v.messagesSince > int64(time.Second) {
+		v.messagesSince, v.messages = now, 0
+	}
+	v.messages++
+	over := v.messages > messagesPerSecond
+	v.mu.Unlock()
+	if over {
 		return
 	}
 	if d := v.downtrack(hub.Video, m.Slot); d != nil {
