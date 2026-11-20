@@ -240,7 +240,15 @@ func (s *Server) handle(conn net.Conn) {
 			d.mu.RLock()
 			t := d.wires[m.Wire]
 			d.mu.RUnlock()
-			if t != nil {
+			// Requests to move up are spaced much further apart than
+			// requests to mend a picture. Each edge does that for its own
+			// viewers; done here as well, it holds for all the edges
+			// together, which is what the publisher's encoder feels.
+			switch {
+			case t == nil:
+			case m.Upgrade:
+				t.RequestUpgradeKeyframe(m.Layer)
+			default:
 				t.RequestKeyframe(m.Layer)
 			}
 		}

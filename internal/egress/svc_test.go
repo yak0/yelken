@@ -233,3 +233,46 @@ func TestSVCLateEndOfPictureAfterClimb(t *testing.T) {
 		}
 	}
 }
+
+// A publisher's browser pads its stream with empty packets when it probes
+// its uplink. They carry no layer, and a viewer of scalable video has to
+// have them counted like any other packet: a picture that arrives late from
+// behind one must still be delivered, with every number accounted for.
+func TestSVCPaddingFromThePublisher(t *testing.T) {
+	for _, limit := range []int{0, 1, 2} {
+		r := newSVCRig(t)
+		r.d.SetLimit(limit)
+		r.deliver(r.picture(false)...)
+		r.deliver(r.picture(true)...)
+		r.take()
+
+		r.seq++
+		pad := &media.Packet{Header: rtp.Header{SequenceNumber: r.seq, Timestamp: r.ts, SSRC: 7}, Arrival: r.arrival}
+		late := r.picture(false)
+		next := r.picture(false)
+		r.deliver(pad)
+		r.deliver(next...)
+		r.deliver(late...)
+
+		// One number for the padding, and per picture one for each packet:
+		// forwarded if its layer is, an empty stand-in if not.
+		got := strings.Fields(r.take())
+		seen := map[string]bool{}
+		media := 0
+		for _, f := range got {
+			n, kind, _ := strings.Cut(f, ":")
+			seen[n] = true
+			if strings.HasPrefix(kind, "media") {
+				media++
+			}
+		}
+		for n := 0; n < 1+6+2*(limit+1); n++ {
+			if !seen[fmt.Sprint(n)] {
+				t.Errorf("limit %d: outgoing number %d was never sent: %v", limit, n, got)
+			}
+		}
+		if want := 1 + 2*2*(limit+1); media != want {
+			t.Errorf("limit %d: %d packets with media or padding from the publisher went out, want %d: %v", limit, media, want, got)
+		}
+	}
+}

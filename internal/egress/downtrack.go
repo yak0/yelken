@@ -266,7 +266,11 @@ func (d *Downtrack) WritePacket(t *hub.Track, p *media.Packet) {
 		} else if d.fresh && media.SeqNewer(d.floor, seq) {
 			return
 		}
-	case p.Scalable && t.SVC():
+	case t.SVC() && (p.Scalable || len(p.Payload) == 0):
+		// An empty packet is padding the publisher's browser sent to probe
+		// its uplink. It belongs to no layer, but it has a place in the
+		// numbering like any other packet and has to be accounted for in
+		// the same books, or the numbers around it come out wrong.
 		d.writeSVC(t, p)
 		return
 	case layer != d.cur || ssrc != d.srcSSRC:

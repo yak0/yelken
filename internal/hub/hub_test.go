@@ -12,7 +12,7 @@ import (
 
 type fakeSource struct{ requests atomic.Int32 }
 
-func (f *fakeSource) RequestKeyframe(*Track, int) { f.requests.Add(1) }
+func (f *fakeSource) RequestKeyframe(*Track, int, bool) { f.requests.Add(1) }
 
 type recorder struct {
 	added, removed []string

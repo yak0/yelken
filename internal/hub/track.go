@@ -43,7 +43,11 @@ type Sink interface {
 
 // Source is where a track's packets come from. It is asked for keyframes.
 type Source interface {
-	RequestKeyframe(t *Track, layer int)
+	// RequestKeyframe asks for a keyframe on a layer. upgrade says nothing
+	// is broken, a viewer only wants to move up; a source that passes the
+	// request on must pass that on too, so that the far end can space such
+	// requests as widely as this end does.
+	RequestKeyframe(t *Track, layer int, upgrade bool)
 }
 
 const (
@@ -242,7 +246,7 @@ func (t *Track) requestKeyframe(layer int, gap time.Duration) {
 	if now-last < int64(gap) || !t.lastReq[layer].CompareAndSwap(last, now) {
 		return
 	}
-	t.src.RequestKeyframe(t, layer)
+	t.src.RequestKeyframe(t, layer, gap > keyframeMinGap)
 }
 
 // timeout is how long a layer may be silent before it counts as stopped.

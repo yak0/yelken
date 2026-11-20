@@ -270,10 +270,10 @@ func (c *Client) handleControl(m message) {
 }
 
 // RequestKeyframe implements hub.Source by passing the request upstream.
-func (c *Client) RequestKeyframe(t *hub.Track, layer int) {
+func (c *Client) RequestKeyframe(t *hub.Track, layer int, upgrade bool) {
 	if wire, ok := c.ids.Load(t); ok {
 		// Callers are on the media path and must not wait on a TCP write.
-		go c.send(message{T: msgKeyframe, Wire: wire.(uint16), Layer: layer})
+		go c.send(message{T: msgKeyframe, Wire: wire.(uint16), Layer: layer, Upgrade: upgrade})
 	}
 }
 

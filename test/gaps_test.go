@@ -192,6 +192,51 @@ func TestOriginShedsExcessEdges(t *testing.T) {
 	t.Logf("the origin fed %d nodes and now feeds %d; origin and edges feed %v", before, feeds[0], feeds)
 }
 
+// Keyframes asked for so that a viewer can move up a layer are spaced two
+// seconds apart, because with many viewers each trying for more quality the
+// publisher would otherwise be making keyframes all the time. Each edge
+// keeps to that for its own viewers; the origin has to keep to it for all
+// the edges together, since it is the one encoder that pays.
+func TestUpgradeKeyframesAcrossEdges(t *testing.T) {
+	c := newCluster(t)
+	c.start("origin-1", true, false)
+	var edges []*node.Node
+	for i := 1; i <= 4; i++ {
+		edges = append(edges, c.start(fmt.Sprintf("edge-%d", i), false, true))
+	}
+	p := c.publish("climb", "alice", 3)
+	start := time.Now()
+	var vs []*viewer
+	for _, n := range edges {
+		// Staggered, so that the edges' own two-second gates are out of
+		// step with each other.
+		time.Sleep(400 * time.Millisecond)
+		v, err := startViewer(t, n.URL()+"/whep/climb", 1, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(v.Close)
+		vs = append(vs, v)
+	}
+	eventually(t, 30*time.Second, "every viewer on the top layer", func() bool {
+		for _, v := range vs {
+			if s, _ := v.slot("alice"); s.Layer != 2 {
+				return false
+			}
+		}
+		return true
+	})
+	elapsed := time.Since(start)
+	allowed := int64(elapsed/(2*time.Second)) + 2
+	t.Logf("four viewers on four edges reached the top layer in %v; the publisher was asked for %d and %d keyframes on the upper layers",
+		elapsed.Round(100*time.Millisecond), p.PLIs[1].Load(), p.PLIs[2].Load())
+	for l := 1; l <= 2; l++ {
+		if got := p.PLIs[l].Load(); got > allowed {
+			t.Errorf("layer %d: %d keyframe requests in %v, want at most %d", l, got, elapsed.Round(100*time.Millisecond), allowed)
+		}
+	}
+}
+
 // A publisher's encoder drops its top simulcast layer, as browsers do when
 // short of CPU or uplink. Every viewer on that layer is looking at a frozen
 // picture until the node notices and moves them, so it has to notice in

@@ -36,6 +36,7 @@ type message struct {
 	Hops    int         `json:"hops"` // in state: the sender's distance from the channel's origin, -1 if it has no source
 	Wire    uint16      `json:"wire,omitempty"`
 	Layer   int         `json:"layer,omitempty"`
+	Upgrade bool        `json:"upgrade,omitempty"` // in keyframe: wanted to move a viewer up, not to mend a picture
 	Error   string      `json:"error,omitempty"`
 }
 

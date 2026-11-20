@@ -58,8 +58,14 @@ func h264Keyframe(b []byte) bool {
 	if len(b) < 1 {
 		return false
 	}
+	// A keyframe starts at its sequence parameter set, not at the IDR
+	// slice. A decoder joining at the slice has no parameter sets and can
+	// show nothing; and once the stream is taken to start there, the packet
+	// that carried them, arriving late or repaired, is from "before the
+	// start" and thrown away. WebRTC senders put the parameter sets in
+	// front of every IDR, so the set marks the start reliably.
 	switch nal := b[0] & 0x1F; {
-	case nal == 5 || nal == 7:
+	case nal == 7:
 		return true
 	case nal == 24: // STAP-A
 		i := 1
@@ -69,7 +75,7 @@ func h264Keyframe(b []byte) bool {
 			if i >= len(b) {
 				break
 			}
-			if t := b[i] & 0x1F; t == 5 || t == 7 {
+			if b[i]&0x1F == 7 {
 				return true
 			}
 			i += size
@@ -78,8 +84,7 @@ func h264Keyframe(b []byte) bool {
 		if len(b) < 2 {
 			return false
 		}
-		t := b[1] & 0x1F
-		return b[1]&0x80 != 0 && (t == 5 || t == 7)
+		return b[1]&0x80 != 0 && b[1]&0x1F == 7
 	}
 	return false
 }

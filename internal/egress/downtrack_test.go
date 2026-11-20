@@ -13,7 +13,7 @@ import (
 
 type nopSource struct{}
 
-func (nopSource) RequestKeyframe(*hub.Track, int) {}
+func (nopSource) RequestKeyframe(*hub.Track, int, bool) {}
 
 // The viewer must see one continuous stream no matter what happens to the
 // source: layer switches, a restarted publisher, late packets.

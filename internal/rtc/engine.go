@@ -16,6 +16,7 @@ import (
 	"github.com/pion/interceptor"
 	"github.com/pion/interceptor/pkg/cc"
 	"github.com/pion/interceptor/pkg/gcc"
+	"github.com/pion/interceptor/pkg/nack"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -193,9 +194,18 @@ func New(cfg Config) (*Engine, error) {
 		return nil, err
 	}
 	inReg := &interceptor.Registry{}
-	if err := webrtc.ConfigureNack(in, inReg); err != nil {
+	// A packet the publisher lost is asked for again here, once, for every
+	// viewer. Pion's defaults ask every 100 ms for as long as the packet is
+	// missing; asking sooner mends the picture sooner, and giving up after
+	// a while stops a hole that will never be filled from being asked for
+	// ten times a second.
+	in.RegisterFeedback(webrtc.RTCPFeedback{Type: "nack"}, webrtc.RTPCodecTypeVideo)
+	in.RegisterFeedback(webrtc.RTCPFeedback{Type: "nack", Parameter: "pli"}, webrtc.RTPCodecTypeVideo)
+	nacks, err := nack.NewGeneratorInterceptor(nack.GeneratorInterval(40*time.Millisecond), nack.GeneratorMaxNacksPerPacket(10))
+	if err != nil {
 		return nil, err
 	}
+	inReg.Add(nacks)
 	if err := webrtc.ConfigureRTCPReports(inReg); err != nil {
 		return nil, err
 	}
@@ -212,7 +222,14 @@ func New(cfg Config) (*Engine, error) {
 	if err := webrtc.ConfigureTWCCSender(in, inReg); err != nil {
 		return nil, err
 	}
-	e.Ingest = webrtc.NewAPI(webrtc.WithMediaEngine(in), webrtc.WithInterceptorRegistry(inReg), webrtc.WithSettingEngine(se))
+	// The publisher's retransmissions come back under their original
+	// sequence numbers, and SRTP's replay protection refuses anything more
+	// than 64 packets behind the newest. At a few megabits that is under a
+	// tenth of a second, less than a retransmission takes, so most repairs
+	// would be thrown away on arrival. Duplicates are dropped further in.
+	seIn := se
+	seIn.DisableSRTPReplayProtection(true)
+	e.Ingest = webrtc.NewAPI(webrtc.WithMediaEngine(in), webrtc.WithInterceptorRegistry(inReg), webrtc.WithSettingEngine(seIn))
 
 	// Egress: deliberately without Pion's NACK responder, which keeps a
 	// private copy of every sent packet per viewer. Retransmissions are

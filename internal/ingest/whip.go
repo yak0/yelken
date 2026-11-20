@@ -513,7 +513,7 @@ func discard(remote *webrtc.TrackRemote) {
 }
 
 // RequestKeyframe implements hub.Source by sending the publisher a PLI.
-func (p *Publisher) RequestKeyframe(t *hub.Track, layer int) {
+func (p *Publisher) RequestKeyframe(t *hub.Track, layer int, _ bool) {
 	p.mu.Lock()
 	pt := p.tracks[t.Info.Kind]
 	p.mu.Unlock()

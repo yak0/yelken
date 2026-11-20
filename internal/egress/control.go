@@ -289,8 +289,8 @@ func (v *Viewer) adapt(now int64) {
 		budget = min(c.estimate, sent/2*3) - audio
 	}
 
-	if c.trial != nil {
-		return // one raise at a time
+	if c.trial != nil && c.trialAt == 0 {
+		return // the last raise has not taken effect yet
 	}
 	if v.e.o.Hub.Pool.Busy(v.worker) {
 		// The node is close to its limit. Nobody moves up until it has
@@ -316,7 +316,11 @@ func (v *Viewer) adapt(now int64) {
 		if c.near(cost) {
 			wait = c.hold
 		}
-		raised = now-c.lastUp >= int64(wait) && now-c.lastCongested >= int64(wait)
+		// Counted from when the last raise took effect. A raise that has
+		// been flowing that long without complaint can be built on, though
+		// it stays on trial: if trouble comes inside its window it is the
+		// newest raise that is undone.
+		raised = now-max(c.lastUp, c.trialAt) >= int64(wait) && now-c.lastCongested >= int64(wait)
 	}
 	switch {
 	case raised:
