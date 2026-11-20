@@ -36,12 +36,11 @@ const (
 	// viewer to be tried on every layer at once rather than one step.
 	calmFor = time.Minute
 	// probeFor is how long padding is sent, at the rate of the raise being
-	// considered, before the raise is made. A viewer whose link has never
-	// shown a limit is asked for only probeBrief: most such links have
-	// room, and every viewer waits out the probe before its first good
-	// picture.
-	probeFor   = time.Second
-	probeBrief = 500 * time.Millisecond
+	// considered, before the raise is made.
+	probeFor = time.Second
+	// probeMemory is how long after a viewer's link last showed congestion
+	// its raises go on being probed first.
+	probeMemory = 10 * time.Minute
 	// settle is how long after a failed trial is undone the path is left
 	// to recover. The queue the trial built takes a while to drain and the
 	// estimator goes on reporting it; lowering further for that would
@@ -72,6 +71,7 @@ type control struct {
 	lastUp        int64
 	lastDown      int64
 	lastCongested int64
+	linkTrouble   int64 // when the estimator last reported congestion on the viewer's own link
 	strainedSince int64 // start of the current unbroken run of congestion reports
 	settleUntil   int64 // congestion reports before this are a failed trial's aftermath
 
@@ -276,13 +276,21 @@ func (v *Viewer) adapt(now int64) {
 	}
 
 	if pr := c.probe; pr != nil {
-		troubled := v.e.o.Hub.Pool.Behind(v.worker, now) || (c.est != nil && c.est.HasFeedback() && c.est.Congested())
-		if !troubled && now < pr.until {
+		overloaded := v.e.o.Hub.Pool.Behind(v.worker, now) || v.e.o.Hub.Pool.Busy(v.worker)
+		congested := c.est != nil && c.est.HasFeedback() && c.est.Congested()
+		if !overloaded && !congested && now < pr.until {
 			return // still asking
 		}
 		v.padding(0)
 		c.probe = nil
-		if troubled {
+		if overloaded && !congested {
+			// The node is short of room, which says nothing about the
+			// link. The question is dropped, and asked again later.
+			c.lastCongested = now
+			return
+		}
+		if congested {
+			c.linkTrouble = now
 			// The link, or the node, has no room for it. This counts
 			// against the level exactly as a failed trial would, and the
 			// path is given the same time to recover before anything is
@@ -339,7 +347,7 @@ func (v *Viewer) adapt(now int64) {
 			if c.strainedSince == 0 {
 				c.strainedSince = now
 			}
-			c.lastCongested = now
+			c.lastCongested, c.linkTrouble = now, now
 			if before := c.endTrial(true); before != nil {
 				// A raise is being tried, so the cause is known. Go back
 				// to where things stood, at once, rather than work out a
@@ -431,15 +439,23 @@ func (v *Viewer) adapt(now int64) {
 		raised = now-max(c.lastUp, c.trialAt) >= int64(wait) && now-c.lastCongested >= int64(wait)
 	}
 	extra := cost - sending(ds, current, audio)
+	// Only a viewer whose own link has shown a limit is probed, and only
+	// for as long as that is recent. Padding comes
+	// in packets of 255 bytes at most, so making up the bitrate of a layer
+	// takes four or five times the packets the layer itself would: a node
+	// that probed every viewer as it joined would, when a thousand join at
+	// once, be doing the work of five thousand. Most links have room, and
+	// for those the raise is simply tried; a link that fails the try is
+	// probed from then on, and that is where probing pays, because that
+	// viewer would otherwise see the same failure again and again.
+	// A node short of room is a different matter: its viewers were brought
+	// down to spare it, and padding is the last thing it needs from them.
+	limited := c.linkTrouble != 0 && now-c.linkTrouble < int64(probeMemory)
 	switch {
-	case raised && extra > 0 && c.est != nil && c.est.HasFeedback() && v.padding(extra):
+	case raised && extra > 0 && limited && c.est != nil && c.est.HasFeedback() && v.padding(extra):
 		// Ask first. Padding at the rate of the difference goes out with
 		// the stream as it is; the raise follows only if the link takes it.
-		ask := probeFor
-		if c.ceiling == 0 && c.lastCongested == 0 {
-			ask = probeBrief
-		}
-		c.probe = &probe{before: current, next: next, cost: cost, until: now + int64(ask)}
+		c.probe = &probe{before: current, next: next, cost: cost, until: now + int64(probeFor)}
 		c.lastUp = now
 	case raised:
 		c.trial, c.trialAt, c.trialCost, c.lastUp = current, 0, cost, now
