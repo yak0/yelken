@@ -105,17 +105,24 @@ type Publisher struct {
 // A zero rate means one small packet per frame. More than one layer is sent
 // as simulcast.
 func StartPublisher(api *webrtc.API, url string, rates []int) (*Publisher, error) {
-	return start(api, url, rates, false)
+	return start(api, url, rates, false, false)
+}
+
+// StartTieredPublisher is StartPublisher with three frame-rate tiers in
+// every layer, the way browsers send VP8 simulcast: frames go tier 0, 2, 1,
+// 2 and round again, each carrying its tier and a picture number.
+func StartTieredPublisher(api *webrtc.API, url string, rates []int) (*Publisher, error) {
+	return start(api, url, rates, false, true)
 }
 
 // StartSVCPublisher is StartPublisher for scalable video: one VP9 stream
 // carrying a spatial layer per entry of rates, in the style browsers call
 // L3T1_KEY, where the layers depend on each other only at keyframes.
 func StartSVCPublisher(api *webrtc.API, url string, rates []int) (*Publisher, error) {
-	return start(api, url, rates, true)
+	return start(api, url, rates, true, false)
 }
 
-func start(api *webrtc.API, url string, rates []int, svc bool) (*Publisher, error) {
+func start(api *webrtc.API, url string, rates []int, svc, tiers bool) (*Publisher, error) {
 	layers := len(rates)
 	if layers < 1 || layers > len(RIDs) {
 		return nil, fmt.Errorf("synth: %d layers, want 1 to %d", layers, len(RIDs))
@@ -229,6 +236,8 @@ func start(api *webrtc.API, url string, rates []int, svc bool) (*Publisher, erro
 		defer videoTick.Stop()
 		defer audioTick.Stop()
 		var frame, audioN uint32
+		var cycle [3]int
+		var base [3]byte
 		seq := [3]uint16{1000, 1000, 1000}
 		for {
 			select {
@@ -258,6 +267,19 @@ func start(api *webrtc.API, url string, rates []int, svc bool) (*Publisher, erro
 					for sid := 0; sid < spatial; sid++ {
 						if !svc {
 							payloads = frameFor(byte(i), key, frame, rates[i])
+							if tiers {
+								if key {
+									cycle[i] = 0 // a keyframe starts the pattern again
+								}
+								tier, sync := []byte{0, 2, 1, 2}[cycle[i]%4], cycle[i]%4 != 3 && !key
+								if tier == 0 {
+									base[i]++
+								}
+								cycle[i]++
+								for k, b := range payloads {
+									payloads[k] = withTiers(b, uint16(frame), base[i], tier, sync)
+								}
+							}
 							break
 						}
 						layerFrame := frameFor(byte(sid), key, frame, rates[sid])
@@ -345,6 +367,24 @@ func frameFor(layer byte, key bool, frame uint32, bps int) [][]byte {
 
 const vp9DescriptorSize = 5
 
+// vp8TierPrefix is how much longer a payload gets when the one-byte VP8
+// descriptor is replaced by one carrying a picture number and a tier.
+const vp8TierPrefix = 5
+
+// withTiers swaps a synthetic payload's one-byte VP8 descriptor for the
+// extended one: a 15-bit picture number, the base-tier counter, and the
+// frame-rate tier with its "depends only on the base tier" bit.
+func withTiers(payload []byte, picture uint16, base, tier byte, sync bool) []byte {
+	first := 0x80 | payload[0]&0x10
+	tid := tier << 6
+	if sync {
+		tid |= 0x20
+	}
+	out := make([]byte, 0, vp8TierPrefix+len(payload))
+	out = append(out, first, 0xE0, 0x80|byte(picture>>8)&0x7F, byte(picture), base, tid)
+	return append(out, payload[1:]...)
+}
+
 // withVP9 puts a VP9 payload descriptor in front of a synthetic payload: a
 // 15-bit picture id, layer indices, and the flags a forwarder reads. On a
 // keyframe no layer is predicted from earlier pictures and the upper layers
@@ -375,10 +415,26 @@ type VideoInfo struct {
 	Layer    int
 	Keyframe bool  // this packet starts a keyframe
 	SentAt   int64 // unix nanoseconds, by the publisher's clock
+	// For a stream with frame-rate tiers: which tier the packet's frame is
+	// in and its picture number as received; Tiered is false otherwise.
+	Tiered  bool
+	Tier    int
+	Picture int
 }
 
 // ParseVideo decodes a payload made by a synthetic publisher.
 func ParseVideo(payload []byte) (VideoInfo, bool) {
+	// Frame-rate tiers: the same header behind an extended VP8 descriptor,
+	// whose last byte stands where the one-byte descriptor was.
+	if b := payload; len(b) >= vp8TierPrefix+headerSize && b[0]&0x80 != 0 && b[1] == 0xE0 && b[vp8TierPrefix+2] == marker && b[vp8TierPrefix+3] <= 2 {
+		body := b[vp8TierPrefix:]
+		return VideoInfo{
+			Layer:    int(body[3]),
+			Keyframe: b[0]&0x10 != 0 && body[1]&1 == 0,
+			SentAt:   int64(binary.BigEndian.Uint64(body[8:])),
+			Tiered:   true, Tier: int(b[5] >> 6), Picture: int(b[2]&0x7F)<<8 | int(b[3]),
+		}, true
+	}
 	if len(payload) >= headerSize && payload[2] == marker && payload[3] <= 2 {
 		return VideoInfo{
 			Layer:    int(payload[3]),

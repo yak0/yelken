@@ -388,12 +388,19 @@ type LayerStats struct {
 	Layer   int    `json:"layer"`
 	Packets uint64 `json:"packets"`
 	Bytes   uint64 `json:"bytes"`
+	// Tiers is the bytes received in each frame-rate tier, base tier first.
+	// A stream without tiers has everything in the first.
+	Tiers [media.MaxTemporal]uint64 `json:"tier_bytes"`
 }
 
 func (t *Track) Stats(now int64) []LayerStats {
 	var out []LayerStats
 	for _, l := range t.ActiveLayers(now) {
-		out = append(out, LayerStats{Layer: l, Packets: t.packets[l].Load(), Bytes: t.bytes[l].Load()})
+		ls := LayerStats{Layer: l, Packets: t.packets[l].Load(), Bytes: t.bytes[l].Load()}
+		for c := range ls.Tiers {
+			ls.Tiers[c] = t.tiers[l][c].Load()
+		}
+		out = append(out, ls)
 	}
 	return out
 }

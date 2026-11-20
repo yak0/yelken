@@ -401,6 +401,96 @@ func linkBetweenLayers(t *testing.T, estimator string) {
 	}
 }
 
+// A link that carries the middle layer at half its frame rate and not
+// whole. The publisher sends three frame-rate tiers in each layer, as
+// browsers do, so there is something between "the middle layer" and "the
+// lowest layer": the middle layer with its top tier dropped. The viewer
+// should get that, as a stream a decoder accepts: no holes in the sequence
+// numbers, and picture numbers that count up by one.
+func TestFrameRateFollowsTheLink(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes half a minute")
+	}
+	c := newCluster(t)
+	c.start("node-1", true, true)
+	// Per layer: a quarter of the bits are tier 0, a quarter tier 1, half
+	// tier 2. The middle layer costs 400, 200 or 100 kbit/s.
+	p, err := synth.StartTieredPublisher(clientAPI(), c.whip("fps", "alice"), []int{100_000, 400_000, 1_200_000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	link := newThrottle(t)
+	v := c.watchVia("fps", 1, link)
+	state := func() slotState { s, _ := v.slot("alice"); return s }
+	eventually(t, 15*time.Second, "the top layer at full frame rate on an open link", func() bool {
+		s := state()
+		return s.Layer == 2 && s.Tier == 2
+	})
+
+	link.rate.Store(320_000)
+	eventually(t, 20*time.Second, "the middle layer at a reduced frame rate", func() bool {
+		s := state()
+		return s.Layer == 1 && s.Tier < 2
+	})
+	time.Sleep(2 * time.Second)
+
+	st := v.video("alice")
+	snap := func() (hits [3]int, gaps int) {
+		gaps = st.skippedPictures()
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		return st.tierHits, gaps
+	}
+	before, gapsBefore := snap()
+	_, missingBefore, _ := st.snapshot(20)
+	var samples, onMiddle, reduced int
+	for end := time.Now().Add(12 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		samples++
+		s := state()
+		if s.Layer == 1 {
+			onMiddle++
+		}
+		if s.Tier < 2 {
+			reduced++
+		}
+	}
+	after, gapsAfter := snap()
+	_, missingAfter, _ := st.snapshot(20)
+	var got [3]int
+	total := 0
+	for i := range got {
+		got[i] = after[i] - before[i]
+		total += got[i]
+	}
+	t.Logf("12s on a 320 kbit/s link: middle layer %d%% of the time, reduced frame rate %d%%; packets per tier %v; %d picture numbers skipped, %d sequence numbers missing",
+		onMiddle*100/samples, reduced*100/samples, got, gapsAfter-gapsBefore, missingAfter-missingBefore)
+	if onMiddle*100 < samples*80 {
+		t.Errorf("on the middle layer only %d%% of the time; with frame-rate tiers it fits and the lowest layer should not be needed", onMiddle*100/samples)
+	}
+	if reduced*100 < samples*70 {
+		t.Errorf("at a reduced frame rate only %d%% of the time; the whole middle layer does not fit this link", reduced*100/samples)
+	}
+	if total == 0 || got[2]*100 > total*30 {
+		t.Errorf("packets per tier %v: the top tier should mostly be dropped", got)
+	}
+	if got[0] == 0 || got[1] == 0 {
+		t.Errorf("packets per tier %v: the lower two tiers should both be flowing", got)
+	}
+	// Each try at the full frame rate that fails may cost the decoder a
+	// frame or two; more than that would mean the numbers are not being
+	// closed up.
+	if gaps := gapsAfter - gapsBefore; gaps > 4 {
+		t.Errorf("%d picture numbers were skipped; a decoder waits for each", gaps)
+	}
+
+	link.rate.Store(0)
+	eventually(t, 60*time.Second, "the top layer at full frame rate again", func() bool {
+		s := state()
+		return s.Layer == 2 && s.Tier == 2
+	})
+}
+
 // With an auth secret set, publishing and watching need a token that grants
 // exactly that, on exactly that channel, and a token's name is the
 // publisher's identity whatever the client claims.

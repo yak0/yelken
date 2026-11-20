@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -139,6 +140,7 @@ type slotState struct {
 	Layer     int    `json:"layer"`
 	Max       int    `json:"max"`
 	Limit     int    `json:"limit"`
+	Tier      int    `json:"tier"`
 	Layers    []int  `json:"layers"`
 }
 
@@ -162,6 +164,32 @@ type stream struct {
 	sentAt  int64
 	reports int
 	report  rtcp.SenderReport
+
+	// For a stream with frame-rate tiers: packets per tier, and every
+	// picture number received, with which of them were keyframes.
+	tierHits [3]int
+	pics     map[int]bool
+	keyPics  map[int]bool
+}
+
+// skippedPictures counts picture numbers that never arrived, in whatever
+// order the rest did. A VP8 decoder waits for each of those. A jump at a
+// keyframe does not count: the decoder starts afresh there.
+func (s *stream) skippedPictures() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ids := make([]int, 0, len(s.pics))
+	for id := range s.pics {
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+	skipped := 0
+	for i := 1; i < len(ids); i++ {
+		if !s.keyPics[ids[i]] {
+			skipped += ids[i] - ids[i-1] - 1
+		}
+	}
+	return skipped
 }
 
 func (s *stream) add(h *rtp.Header, payload []byte, video bool) {
@@ -179,6 +207,16 @@ func (s *stream) add(h *rtp.Header, payload []byte, video bool) {
 			s.tsBack++
 		}
 		s.last, s.lastTS = seq, h.Timestamp
+	}
+	if info, ok := synth.ParseVideo(payload); video && ok && info.Tiered {
+		s.tierHits[info.Tier]++
+		if s.pics == nil {
+			s.pics, s.keyPics = map[int]bool{}, map[int]bool{}
+		}
+		s.pics[info.Picture] = true
+		if info.Keyframe {
+			s.keyPics[info.Picture] = true
+		}
 	}
 	if info, ok := synth.ParseVideo(payload); video && ok {
 		s.lastLayer = info.Layer

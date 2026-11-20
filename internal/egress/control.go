@@ -158,6 +158,9 @@ func (v *Viewer) demands(now int64) (ds []demand, limits []int, audio int) {
 			continue
 		}
 		ds[i].max = whole(max)
+		if max >= 0 {
+			ds[i].max = s.video.MaxLevel()
+		}
 		for _, l := range t.ActiveLayers(now) {
 			rates := t.Rates(l, now)
 			full := rates[media.MaxTemporal-1]

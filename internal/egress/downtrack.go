@@ -53,6 +53,7 @@ type Downtrack struct {
 	// when the stream began waiting for a point in the bitstream where a
 	// higher tier may be joined.
 	tlimit  int
+	tmax    int // the highest tier the viewer itself wants
 	tcur    int
 	tslow   int64
 	srcSSRC uint32
@@ -157,7 +158,7 @@ func newDowntrack(kind hub.Kind, local *webrtc.TrackLocalStaticRTP, clock uint32
 	top := media.MaxLayers - 1
 	return &Downtrack{
 		kind: kind, local: local, clock: clock, node: node, max: top, limit: top, cur: -1, target: -1, resend: resendBurst,
-		tlimit: media.MaxTemporal - 1, tcur: media.MaxTemporal - 1,
+		tlimit: media.MaxTemporal - 1, tmax: media.MaxTemporal - 1, tcur: media.MaxTemporal - 1,
 	}
 }
 
@@ -190,13 +191,32 @@ func (d *Downtrack) Enable() {
 }
 
 // SetMax sets the highest layer the viewer wants, or layerPaused.
-func (d *Downtrack) SetMax(max int) {
+func (d *Downtrack) SetMax(max int) { d.SetMaxLevel(max, media.MaxTemporal-1) }
+
+// SetMaxLevel is SetMax with a frame rate: the viewer also wants no more
+// than tiers frame-rate tiers, whatever layer it is on. A small tile on a
+// page needs neither the resolution nor every frame.
+func (d *Downtrack) SetMaxLevel(max, tiers int) {
 	d.mu.Lock()
 	d.max = min(max, media.MaxLayers-1)
+	d.tmax = min(media.MaxTemporal-1, tiers)
+	if d.tmax < 0 {
+		d.tmax = 0
+	}
 	if d.max < 0 {
 		d.max, d.cur, d.target = layerPaused, -1, -1
 	}
 	d.mu.Unlock()
+}
+
+// MaxLevel reports the viewer's own cap as a level on the quality ladder.
+func (d *Downtrack) MaxLevel() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.max < 0 {
+		return d.max
+	}
+	return d.max*media.MaxTemporal + d.tmax
 }
 
 // SetLimit sets the highest layer the bandwidth controller allows. A
@@ -257,9 +277,9 @@ func (d *Downtrack) Tiers() (cur, limit int) {
 // rate.
 func (d *Downtrack) twant() int {
 	if d.cur >= d.limit {
-		return d.tlimit
+		return min(d.tlimit, d.tmax)
 	}
-	return media.MaxTemporal - 1
+	return d.tmax
 }
 
 // Tick re-evaluates which layer this viewer should be on. Switching up or

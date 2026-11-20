@@ -666,7 +666,11 @@ type slotState struct {
 	Layer     int    `json:"layer"`
 	Max       int    `json:"max"`
 	Limit     int    `json:"limit"` // highest layer the connection is judged able to carry
-	Layers    []int  `json:"layers"`
+	// Tier is the highest frame-rate tier being forwarded: 2 is every
+	// frame, 1 about half of them, 0 about a quarter. It only goes below 2
+	// for streams that have tiers.
+	Tier   int   `json:"tier"`
+	Layers []int `json:"layers"`
 }
 
 // sendState tells the viewer which publisher is in which slot and which
@@ -685,6 +689,7 @@ func (v *Viewer) sendState(now int64) {
 			st.VideoMid = s.video.mid
 			t, cur, max, limit := s.video.State()
 			st.Layer, st.Max, st.Limit = cur, max, limit
+			st.Tier, _ = s.video.Tiers()
 			if t != nil {
 				st.Publisher = t.Info.Publisher
 				st.Layers = append(st.Layers, t.ActiveLayers(now)...)
@@ -725,6 +730,9 @@ func (v *Viewer) onMessage(data []byte) {
 		Type string `json:"type"`
 		Slot int    `json:"slot"`
 		Max  int    `json:"max"`
+		// Tiers is the highest frame-rate tier wanted: 2 or absent for
+		// every frame, 1 for about half, 0 for about a quarter.
+		Tiers *int `json:"tiers"`
 	}
 	if len(data) > 256 || json.Unmarshal(data, &m) != nil || m.Type != "layer" {
 		return
@@ -745,7 +753,11 @@ func (v *Viewer) onMessage(data []byte) {
 		return
 	}
 	if d := v.downtrack(hub.Video, m.Slot); d != nil {
-		d.SetMax(m.Max)
+		tiers := maxTiers
+		if m.Tiers != nil {
+			tiers = *m.Tiers
+		}
+		d.SetMaxLevel(m.Max, tiers)
 		v.poke()
 	}
 }

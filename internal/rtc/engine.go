@@ -217,8 +217,16 @@ func New(cfg Config) (*Engine, error) {
 	// the dependency descriptor extension; to any other it quietly sends
 	// just the first, lowest layer. The node does not read the descriptor,
 	// it only has to offer it.
-	if err := in.RegisterHeaderExtension(webrtc.RTPHeaderExtensionCapability{URI: dependencyDescriptorURI}, webrtc.RTPCodecTypeVideo); err != nil {
-		return nil, err
+	//
+	// It is not offered for VP8, and offering it there does harm. A browser
+	// that may use the descriptor moves VP8's picture number and frame-rate
+	// tier out of the payload and into it, leaving a one-byte payload
+	// descriptor, and the node, which reads the payload, then sees a stream
+	// with no tiers at all.
+	if mime := video.MimeType; mime == webrtc.MimeTypeVP9 || mime == webrtc.MimeTypeAV1 {
+		if err := in.RegisterHeaderExtension(webrtc.RTPHeaderExtensionCapability{URI: dependencyDescriptorURI}, webrtc.RTPCodecTypeVideo); err != nil {
+			return nil, err
+		}
 	}
 	if err := webrtc.ConfigureTWCCSender(in, inReg); err != nil {
 		return nil, err

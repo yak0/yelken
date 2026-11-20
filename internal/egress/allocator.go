@@ -9,6 +9,9 @@ import "yelken/internal/media"
 // rate ranks above the middle layer at full rate.
 const levels = media.MaxLayers * media.MaxTemporal
 
+// maxTiers is the top frame-rate tier: every frame.
+const maxTiers = media.MaxTemporal - 1
+
 // whole is the level of a layer at its full frame rate.
 func whole(layer int) int {
 	if layer < 0 {

@@ -68,9 +68,11 @@ export class YelkenPlayer {
     await pc.setRemoteDescription({ type: 'answer', sdp: await res.text() });
   }
 
-  // setMaxLayer caps the quality of one slot; -1 pauses its video.
-  setMaxLayer(slot, max) {
-    if (this.dc?.readyState === 'open') this.dc.send(JSON.stringify({ type: 'layer', slot, max }));
+  // setMaxLayer caps the quality of one slot; -1 pauses its video. tiers
+  // caps its frame rate as well, for streams that have frame-rate tiers:
+  // 2 is every frame, 1 about half of them, 0 about a quarter.
+  setMaxLayer(slot, max, tiers = 2) {
+    if (this.dc?.readyState === 'open') this.dc.send(JSON.stringify({ type: 'layer', slot, max, tiers }));
   }
 
   retry(reason, delay = this.backoff) {
