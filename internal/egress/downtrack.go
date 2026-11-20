@@ -149,6 +149,9 @@ func (d *Downtrack) Bind(t *hub.Track) {
 func (d *Downtrack) Unbind(t *hub.Track) {
 	d.mu.Lock()
 	if d.src == t {
+		if d.kind == hub.Video && d.cur >= 0 {
+			d.sendBlank() // the viewer was being shown this publisher
+		}
 		d.src, d.cur, d.target, d.held = nil, -1, -1, false
 	}
 	d.mu.Unlock()

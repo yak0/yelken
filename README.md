@@ -456,6 +456,9 @@ front of them. `Dockerfile` builds a small image with both binaries.
   the viewer stays on the middle layer, tries the top at lengthening
   intervals and never falls through to the lowest
 - a publisher dropping its top layer and bringing it back
+- black keyframes when a publisher leaves, continuing the stream's
+  numbering, with the next publisher carrying on after them
+- a retransmission request for a packet the worker dropped
 - the publisher's sender reports reaching a viewer through origin, relay and
   edge; sound and picture of one instant described as one instant; a layer
   switch keeping the timeline to the tick
@@ -574,6 +577,10 @@ were defects here, and are fixed:
   took 55 ms longer to get here. See "Time comes from the publisher" above.
   In Chrome, watching through an edge and switching between all three layers,
   sound and picture played within 8 ms of each other with nothing frozen.
+  That check shows the node's own reports are accepted and nothing broke; on
+  one machine, with a drawn test pattern, arrival time would have looked
+  much the same. The 80 ms case is covered by a unit test, not by a real
+  network.
 - **An H.264 stream could be joined at an IDR slice with no parameter sets**,
   which no decoder can use, and the late packet carrying them was then
   dropped as older than the start.
@@ -581,6 +588,13 @@ were defects here, and are fixed:
   numbering of scalable video**: a viewer above the lowest layer got a hole
   for each padding packet, and one on the lowest could lose a whole late
   picture.
+- **A publisher that left stayed on screen.** A stock WHEP player, which has
+  no data channel to tell it the slot is empty, went on showing the last
+  picture. The stream now ends with three small black keyframes, as
+  LiveKit's does. They were encoded for this with libvpx and x264 (VP8, VP9
+  and H.264; there is none for AV1), and in Chrome with each of the three a
+  bare WHEP player went to a black 16×16 picture when the publisher stopped
+  and back to 1280×720 when it returned.
 - **A packet an overloaded worker dropped could not be asked for again**,
   though the code said viewers recover those by retransmission: a request
   was answered only for packets the viewer's stream had seen go by. This one
@@ -680,9 +694,7 @@ These are known gaps, roughly in the order they matter:
 - **Smoother upgrades.** A trial of a layer that does not fit costs the
   viewer a second or so of delay or loss before it is undone. Probing with
   padding before switching, as LiveKit does, would avoid that.
-- **Left from the comparison with LiveKit.** When a publisher leaves, its
-  last picture stays in a stock player's slot until someone else takes it;
-  LiveKit sends a few blank frames. VP8 picture numbers are not rewritten
+- **Left from the comparison with LiveKit.** VP8 picture numbers are not rewritten
   across layer switches, which Chrome tolerates because every switch is at a
   keyframe. Retransmissions to viewers go out as plain duplicates rather
   than RTX, so a viewer's loss statistics understate what its link lost.

@@ -400,3 +400,71 @@ func TestNackForAPacketTheWorkerDropped(t *testing.T) {
 		t.Errorf("resent %v for requests that should be ignored", sent)
 	}
 }
+
+// When a publisher leaves, the viewer is sent a few black keyframes so that
+// a player with no other way of knowing stops showing its last picture. The
+// frames are real keyframes of the stream's codec, they continue the
+// stream's numbering, and whoever takes the slot next carries on after them.
+func TestBlackFramesWhenAPublisherLeaves(t *testing.T) {
+	for _, mime := range []string{webrtc.MimeTypeVP8, webrtc.MimeTypeVP9, webrtc.MimeTypeH264, webrtc.MimeTypeAV1} {
+		frame := blankFrame(mime)
+		if mime == webrtc.MimeTypeAV1 {
+			if frame != nil {
+				t.Error("a blank frame for AV1, which is not supposed to have one")
+			}
+			continue
+		}
+		if !media.IsKeyframeStart(mime, frame) {
+			t.Errorf("%s: the blank frame is not a keyframe by the node's own reading", mime)
+		}
+
+		pool := hub.NewPool(1, 16)
+		first := hub.NewTrack(hub.TrackInfo{ID: "a/video", Publisher: "a", Kind: hub.Video, Mime: mime}, true, nopSource{}, pool)
+		local, _ := webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{MimeType: mime, ClockRate: 90000}, "video", "s")
+		d := newDowntrack(hub.Video, local, 90000, &Totals{})
+		d.Bind(first)
+		d.Enable()
+		type sent struct {
+			seq    uint16
+			ts     uint32
+			marker bool
+		}
+		var out []sent
+		d.trace = func(h *rtp.Header) { out = append(out, sent{h.SequenceNumber, h.Timestamp, h.Marker}) }
+		arrival := time.Now().UnixNano()
+		feed := func(src *hub.Track, seq uint16, key bool) {
+			arrival += int64(33 * time.Millisecond)
+			p := &media.Packet{Header: rtp.Header{SequenceNumber: seq, Timestamp: uint32(seq) * 3000, SSRC: 10}, Payload: make([]byte, 100), Keyframe: key, Arrival: arrival}
+			src.Write(p)
+			d.WritePacket(src, p)
+		}
+		feed(first, 100, true)
+		feed(first, 101, false)
+		last := out[len(out)-1]
+		out = nil
+		d.Unbind(first)
+		if len(out) != blankFrames {
+			t.Fatalf("%s: %d packets when the publisher left, want %d black frames", mime, len(out), blankFrames)
+		}
+		for i, s := range out {
+			if s.seq != last.seq+1 || int32(s.ts-last.ts) <= 0 || !s.marker {
+				t.Errorf("%s: black frame %d is %+v after %+v; want the next number, a later time and the end-of-frame mark", mime, i, s, last)
+			}
+			last = s
+		}
+		// Nothing for a stream that was showing nothing.
+		out = nil
+		d.Unbind(first)
+		if len(out) != 0 {
+			t.Errorf("%s: black frames for a slot that was already empty", mime)
+		}
+		// The next publisher carries on from there.
+		second := hub.NewTrack(hub.TrackInfo{ID: "b/video", Publisher: "b", Kind: hub.Video, Mime: mime}, true, nopSource{}, pool)
+		d.Bind(second)
+		feed(second, 9000, true)
+		if len(out) != 1 || out[0].seq != last.seq+1 || int32(out[0].ts-last.ts) <= 0 {
+			t.Errorf("%s: the next publisher starts at %+v after %+v; want the numbering to carry on", mime, out, last)
+		}
+		pool.Close()
+	}
+}
