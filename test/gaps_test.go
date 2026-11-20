@@ -192,6 +192,63 @@ func TestOriginShedsExcessEdges(t *testing.T) {
 	t.Logf("the origin fed %d nodes and now feeds %d; origin and edges feed %v", before, feeds[0], feeds)
 }
 
+// The publisher's sender reports, which say when each timestamp was
+// captured, make their way from the origin over the relay to an edge and
+// shape the reports the edge sends its viewer. A player keeps sound and
+// picture in step by those; see TestReportsToViewersFollowThePublisher for
+// what difference it makes.
+func TestSenderReportsReachTheViewer(t *testing.T) {
+	c := newCluster(t)
+	origin := c.start("origin-1", true, false)
+	edge := c.start("edge-1", false, true)
+	c.publish("sync", "alice", 3)
+	v := c.watch("sync", 1)
+
+	reported := func(n *node.Node) (audio, video int) {
+		for _, ch := range n.Stats().Channels {
+			for _, tr := range ch.Tracks {
+				if tr.Kind == "audio" {
+					audio = tr.Reports
+				} else {
+					video = tr.Reports
+				}
+			}
+		}
+		return
+	}
+	// Publishers report every second or so for video and less often for
+	// audio; the relay passes them on with its next state message.
+	eventually(t, 15*time.Second, "the origin to have the publisher's reports for the sound and all three layers", func() bool {
+		a, vd := reported(origin)
+		return a == 1 && vd == 3
+	})
+	eventually(t, 10*time.Second, "the edge to have them too", func() bool {
+		a, vd := reported(edge)
+		return a == 1 && vd == 3
+	})
+	eventually(t, 10*time.Second, "the viewer to be sent reports for both streams", func() bool {
+		a, vd := v.audio("alice"), v.video("alice")
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		vd.mu.Lock()
+		defer vd.mu.Unlock()
+		return a.reports >= 3 && vd.reports >= 3
+	})
+	// What the viewer is told about a picture's time has to agree with
+	// when the publisher sent it. On one machine that is the same clock,
+	// give or take the trip.
+	vd := v.video("alice")
+	vd.mu.Lock()
+	told := time.Unix(0, int64(vd.report.NTPTime>>32-2208988800)*1e9+int64(vd.report.NTPTime&0xFFFFFFFF)*1e9>>32).
+		Add(-time.Duration(int32(vd.report.RTPTime-vd.sentTS)) * time.Second / 90000)
+	sent := time.Unix(0, vd.sentAt)
+	vd.mu.Unlock()
+	t.Logf("the viewer is told its newest picture was captured %v from when the publisher sent it", told.Sub(sent).Round(time.Millisecond))
+	if off := told.Sub(sent); off < -250*time.Millisecond || off > 250*time.Millisecond {
+		t.Errorf("the edge's reports place a picture %v from when it was sent", off)
+	}
+}
+
 // Keyframes asked for so that a viewer can move up a layer are spaced two
 // seconds apart, because with many viewers each trying for more quality the
 // publisher would otherwise be making keyframes all the time. Each edge

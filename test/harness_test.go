@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 
@@ -154,6 +155,13 @@ type stream struct {
 	keys      int
 	tsBack    int
 	lastTS    uint32
+
+	// The latest video packet's timestamp and when the publisher says it
+	// sent it, and the sender reports the node has sent for this stream.
+	sentTS  uint32
+	sentAt  int64
+	reports int
+	report  rtcp.SenderReport
 }
 
 func (s *stream) add(h *rtp.Header, payload []byte, video bool) {
@@ -175,6 +183,7 @@ func (s *stream) add(h *rtp.Header, payload []byte, video bool) {
 	if info, ok := synth.ParseVideo(payload); video && ok {
 		s.lastLayer = info.Layer
 		s.layerHits[info.Layer]++
+		s.sentTS, s.sentAt = h.Timestamp, info.SentAt
 		if info.Keyframe {
 			s.keys++
 		}
@@ -297,6 +306,21 @@ func startViewerWith(t *testing.T, api *webrtc.API, url string, slots int, link 
 		}
 		s := v.stream(mid)
 		video := remote.Kind() == webrtc.RTPCodecTypeVideo
+		go func() {
+			for {
+				pkts, _, err := receiver.ReadRTCP()
+				if err != nil {
+					return
+				}
+				for _, pkt := range pkts {
+					if sr, ok := pkt.(*rtcp.SenderReport); ok {
+						s.mu.Lock()
+						s.reports, s.report = s.reports+1, *sr
+						s.mu.Unlock()
+					}
+				}
+			}
+		}()
 		for {
 			pkt, _, err := remote.ReadRTP()
 			if err != nil {

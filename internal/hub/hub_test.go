@@ -168,3 +168,44 @@ func TestDemandAndSweep(t *testing.T) {
 		t.Error("an idle, empty channel was not swept")
 	}
 }
+
+// Sender reports relate one layer's timestamps to another's, survive a
+// report that makes no sense, and follow a publisher that really has
+// started counting from somewhere else.
+func TestSenderReports(t *testing.T) {
+	h := New(NewPool(1, 16))
+	defer h.Pool.Close()
+	v := NewTrack(TrackInfo{ID: "a/video", Publisher: "a", Kind: Video, ClockRate: 90000}, true, &fakeSource{}, h.Pool)
+	ntp := func(seconds float64) uint64 { return uint64(seconds * (1 << 32)) }
+
+	if _, ok := v.LayerOffset(0, 2); ok {
+		t.Fatal("an offset between layers with no reports")
+	}
+	// Layer 0 reported at t=1000s with timestamp 5000; layer 2 half a
+	// second later with timestamp 900000. Half a second is 45000 ticks, so
+	// at t=1000s layer 2 stood at 855000: 850000 ahead of layer 0.
+	v.SetSenderReport(0, SenderReport{NTP: ntp(1000), RTP: 5000})
+	v.SetSenderReport(2, SenderReport{NTP: ntp(1000.5), RTP: 900000})
+	if off, ok := v.LayerOffset(0, 2); !ok || off != 850000 {
+		t.Errorf("offset from layer 0 onto layer 2 = %d, %v; want 850000", off, ok)
+	}
+	if off, _ := v.LayerOffset(2, 0); off != -850000&0xFFFFFFFF {
+		t.Errorf("offset back = %d; want the same the other way", int32(off))
+	}
+
+	// A report that says the clock ran at ten times its rate is set aside.
+	v.SetSenderReport(0, SenderReport{NTP: ntp(1001), RTP: 5000 + 900000})
+	if r, _ := v.Report(0); r.RTP != 5000 {
+		t.Errorf("an implausible report replaced a good one: %+v", r)
+	}
+	// A second one that agrees with it is believed: the stream restarted.
+	v.SetSenderReport(0, SenderReport{NTP: ntp(1002), RTP: 5000 + 900000 + 90000})
+	if r, _ := v.Report(0); r.RTP != 5000+900000+90000 {
+		t.Errorf("a publisher that restarted its timestamps was not followed: %+v", r)
+	}
+	// An ordinary next report is simply taken.
+	v.SetSenderReport(2, SenderReport{NTP: ntp(1001.5), RTP: 900000 + 90000})
+	if r, _ := v.Report(2); r.RTP != 990000 {
+		t.Errorf("a normal report was not recorded: %+v", r)
+	}
+}

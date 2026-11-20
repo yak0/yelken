@@ -17,6 +17,7 @@ import (
 	"github.com/pion/interceptor/pkg/cc"
 	"github.com/pion/interceptor/pkg/gcc"
 	"github.com/pion/interceptor/pkg/nack"
+	"github.com/pion/interceptor/pkg/report"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -269,9 +270,13 @@ func New(cfg Config) (*Engine, error) {
 			outReg.Add(factory)
 		}
 	}
-	if err := webrtc.ConfigureRTCPReports(outReg); err != nil {
+	// Receiver reports only. Sender reports to viewers are written by the
+	// egress package, from the publisher's own; see egress.Downtrack.
+	reports, err := report.NewReceiverInterceptor()
+	if err != nil {
 		return nil, err
 	}
+	outReg.Add(reports)
 	if err := webrtc.ConfigureTWCCHeaderExtensionSender(out, outReg); err != nil {
 		return nil, err
 	}

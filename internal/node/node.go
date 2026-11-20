@@ -924,6 +924,10 @@ type TrackStats struct {
 	Local  bool             `json:"local"`
 	Sinks  int              `json:"sinks"`
 	Layers []hub.LayerStats `json:"layers"`
+	// Reports is how many of the track's layers the publisher has sent a
+	// sender report for. Without them viewers' sound and picture are kept
+	// in step by arrival time only.
+	Reports int `json:"sender_reports"`
 }
 
 type ChannelStats struct {
@@ -985,7 +989,14 @@ func (n *Node) Stats() Stats {
 	for _, c := range n.hub.Channels() {
 		cs := ChannelStats{Name: c.Name, Demand: c.Demand(), Tracks: []TrackStats{}}
 		for _, t := range c.Tracks() {
-			cs.Tracks = append(cs.Tracks, TrackStats{TrackInfo: t.Info, Local: t.Local, Sinks: t.SinkCount(), Layers: t.Stats(now)})
+			ts := TrackStats{TrackInfo: t.Info, Local: t.Local, Sinks: t.SinkCount(), Layers: t.Stats(now)}
+			for l := 0; ; l++ {
+				if _, ok := t.Report(l); !ok {
+					break
+				}
+				ts.Reports++
+			}
+			cs.Tracks = append(cs.Tracks, ts)
 		}
 		s.Channels = append(s.Channels, cs)
 	}

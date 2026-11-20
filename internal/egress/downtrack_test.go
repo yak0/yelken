@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 
@@ -217,5 +218,134 @@ func TestDowngradeStopsTheHigherLayer(t *testing.T) {
 	}
 	if !feed(0, true) || d.cur != 0 {
 		t.Errorf("the viewer's choice did not take effect at the lower layer's keyframe; on %d", d.cur)
+	}
+}
+
+// Simulcast layers count their timestamps from different starting points.
+// With the publisher's sender reports, a viewer moved from one layer to
+// another keeps one exact timeline: the same picture has the same time
+// whichever layer it came from. Without them all the node can do is go by
+// when the new layer's keyframe happened to arrive.
+func TestSwitchKeepsTheTimeline(t *testing.T) {
+	for _, reports := range []bool{true, false} {
+		pool := hub.NewPool(1, 16)
+		src := hub.NewTrack(hub.TrackInfo{ID: "a/video", Publisher: "a", Kind: hub.Video, ClockRate: 90000}, true, nopSource{}, pool)
+		local, _ := webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000}, "video", "s")
+		d := newDowntrack(hub.Video, local, 90000, &Totals{})
+		d.Bind(src)
+		d.Enable()
+
+		start := time.Now().UnixNano()
+		// What each layer's timestamp is t seconds in, and the publisher's
+		// clock, which is not the node's.
+		ts := func(layer uint8, at float64) uint32 {
+			return [3]uint32{1000, 0, 5_000_000}[layer] + uint32(at*90000)
+		}
+		ntp := func(at float64) uint64 { return unixNanoToNTP(start + int64(3.7e9) + int64(at*1e9)) }
+		if reports {
+			src.SetSenderReport(0, hub.SenderReport{NTP: ntp(1.0), RTP: ts(0, 1.0)})
+			src.SetSenderReport(2, hub.SenderReport{NTP: ntp(1.5), RTP: ts(2, 1.5)})
+		}
+		seq := [3]uint16{100, 0, 300}
+		feed := func(layer uint8, captured, delay float64, key bool) {
+			seq[layer]++
+			p := &media.Packet{
+				Header:  rtp.Header{SequenceNumber: seq[layer], Timestamp: ts(layer, captured), SSRC: 10 + uint32(layer)},
+				Payload: make([]byte, 100), Layer: layer, Keyframe: key, Arrival: start + int64((captured+delay)*1e9),
+			}
+			src.Write(p)
+			d.WritePacket(src, p)
+		}
+		frame := 1.0 / 30
+		feed(0, 2.0, 0.010, true)
+		feed(2, 2.0, 0.010, false)
+		d.Tick(start + int64(2.02e9))
+		feed(0, 2.0+frame, 0.010, false)
+		before := d.lastTS
+		// The same picture on the top layer, a keyframe, so bigger and
+		// later to arrive.
+		feed(2, 2.0+frame, 0.065, true)
+		if d.cur != 2 {
+			t.Fatalf("reports=%v: did not switch; on layer %d", reports, d.cur)
+		}
+		atSwitch := int32(d.lastTS - before)
+		feed(2, 2.0+2*frame, 0.012, false)
+		next := int32(d.lastTS - before)
+		t.Logf("reports=%v: the same picture from the new layer is stamped %d ticks on, the next picture %d", reports, atSwitch, next)
+		if reports {
+			if atSwitch != 1 {
+				t.Errorf("with reports, the same picture on the new layer is %d ticks after the old one; want 1, the least that still moves forward", atSwitch)
+			}
+			if next < 2999 || next > 3001 {
+				t.Errorf("with reports, the next picture is %d ticks on; want one frame, 3000", next)
+			}
+		} else if atSwitch < 4000 {
+			t.Errorf("without reports the switch should go by arrival, about 55 ms or 4950 ticks; got %d", atSwitch)
+		}
+		pool.Close()
+	}
+}
+
+// What a viewer is told about time. A player keeps sound and picture in
+// step by the sender reports of each: this timestamp was this moment. If
+// those moments are when packets passed through the node, picture that took
+// 80 ms longer than sound to get here plays 80 ms late. If they come from
+// the publisher's own reports, the two play as they were captured.
+func TestReportsToViewersFollowThePublisher(t *testing.T) {
+	for _, reports := range []bool{true, false} {
+		pool := hub.NewPool(1, 16)
+		audio := hub.NewTrack(hub.TrackInfo{ID: "a/audio", Publisher: "a", Kind: hub.Audio, ClockRate: 48000}, true, nopSource{}, pool)
+		video := hub.NewTrack(hub.TrackInfo{ID: "a/video", Publisher: "a", Kind: hub.Video, ClockRate: 90000}, true, nopSource{}, pool)
+		mk := func(kind hub.Kind, src *hub.Track, mime string, clock uint32, ssrc uint32) *Downtrack {
+			local, _ := webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{MimeType: mime, ClockRate: clock}, string(kind), "s")
+			d := newDowntrack(kind, local, clock, &Totals{})
+			d.ssrc = ssrc
+			d.Bind(src)
+			d.Enable()
+			return d
+		}
+		da := mk(hub.Audio, audio, webrtc.MimeTypeOpus, 48000, 111)
+		dv := mk(hub.Video, video, webrtc.MimeTypeVP8, 90000, 222)
+
+		start := time.Now().UnixNano()
+		ntp := func(at float64) uint64 { return unixNanoToNTP(start - int64(41e9) + int64(at*1e9)) } // the publisher's clock is 41 s behind
+		if reports {
+			audio.SetSenderReport(0, hub.SenderReport{NTP: ntp(1.0), RTP: 7000 + 48000})
+			video.SetSenderReport(0, hub.SenderReport{NTP: ntp(1.3), RTP: 90_000_000 + uint32(1.3*90000)})
+		}
+		// One instant, captured two seconds in: its sound reaches the node
+		// 20 ms later and its picture 100 ms later.
+		pa := &media.Packet{Header: rtp.Header{SequenceNumber: 1, Timestamp: 7000 + 2*48000, SSRC: 1}, Payload: make([]byte, 50), Arrival: start + int64(2.020e9)}
+		pv := &media.Packet{Header: rtp.Header{SequenceNumber: 1, Timestamp: 90_000_000 + 2*90000, SSRC: 2}, Payload: make([]byte, 50), Keyframe: true, Arrival: start + int64(2.100e9)}
+		audio.Write(pa)
+		da.WritePacket(audio, pa)
+		video.Write(pv)
+		dv.WritePacket(video, pv)
+
+		var clock slotClock
+		now := start + int64(2.2e9)
+		sa, sv := da.senderReport(now, &clock), dv.senderReport(now, &clock)
+		if sa == nil || sv == nil {
+			t.Fatalf("reports=%v: no sender report for a flowing stream: %v %v", reports, sa, sv)
+		}
+		if sa.SSRC != 111 || sv.SSRC != 222 || sa.PacketCount != 1 {
+			t.Errorf("reports=%v: wrong stream or counts: %+v %+v", reports, sa, sv)
+		}
+		// When, by each report, was that instant?
+		when := func(sr *rtcp.SenderReport, stamped uint32, clock int64) int64 {
+			return ntpToUnixNano(sr.NTPTime) - int64(int32(sr.RTPTime-stamped))*int64(time.Second)/clock
+		}
+		skew := time.Duration(when(sv, dv.lastTS, 90000) - when(sa, da.lastTS, 48000))
+		t.Logf("reports=%v: the viewer is told the picture was %v after the sound", reports, skew.Round(time.Millisecond))
+		if reports && (skew < -2*time.Millisecond || skew > 2*time.Millisecond) {
+			t.Errorf("with the publisher's reports, sound and picture of one instant are %v apart; want none", skew)
+		}
+		if !reports && skew < 60*time.Millisecond {
+			t.Errorf("without them the difference in arrival, 80 ms, should show; got %v", skew)
+		}
+		if off := time.Duration(ntpToUnixNano(sa.NTPTime) - now); off < -time.Millisecond || off > time.Millisecond {
+			t.Errorf("the report's own time is %v from the node's clock; a viewer measures round trips by it", off)
+		}
+		pool.Close()
 	}
 }

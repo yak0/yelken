@@ -86,16 +86,18 @@ type Track struct {
 	lastPkt [media.MaxLayers]atomic.Int64
 	// Per layer: the newest frame's timestamp and arrival, the usual time
 	// between frames, and when the layer last came back from a stop.
-	frameTS  [media.MaxLayers]atomic.Uint32
-	frameAt  [media.MaxLayers]atomic.Int64
-	frameGap [media.MaxLayers]atomic.Int64
-	revived  [media.MaxLayers]atomic.Int64
-	lastReq  [media.MaxLayers]atomic.Int64
-	packets  [media.MaxLayers]atomic.Uint64
-	bytes    [media.MaxLayers]atomic.Uint64
-	ssrc     [media.MaxLayers]atomic.Uint32
-	svc      atomic.Bool
-	newest   [media.MaxLayers]atomic.Uint32 // highest sequence number seen, plus seenBit
+	frameTS   [media.MaxLayers]atomic.Uint32
+	frameAt   [media.MaxLayers]atomic.Int64
+	frameGap  [media.MaxLayers]atomic.Int64
+	revived   [media.MaxLayers]atomic.Int64
+	reports   [media.MaxLayers]atomic.Pointer[SenderReport]
+	reportOdd [media.MaxLayers]atomic.Bool // the last report was set aside as implausible
+	lastReq   [media.MaxLayers]atomic.Int64
+	packets   [media.MaxLayers]atomic.Uint64
+	bytes     [media.MaxLayers]atomic.Uint64
+	ssrc      [media.MaxLayers]atomic.Uint32
+	svc       atomic.Bool
+	newest    [media.MaxLayers]atomic.Uint32 // highest sequence number seen, plus seenBit
 
 	mu    sync.Mutex
 	sinks []atomic.Pointer[[]Sink] // one copy-on-write list per pool worker
@@ -375,4 +377,63 @@ func (t *Track) Stats(now int64) []LayerStats {
 		out = append(out, LayerStats{Layer: l, Packets: t.packets[l].Load(), Bytes: t.bytes[l].Load()})
 	}
 	return out
+}
+
+// SenderReport is what the publisher last said about one of its streams: at
+// this moment by my clock, the stream's RTP timestamp stood here. It is the
+// only thing that ties a stream's timestamps to the time its media was
+// captured, and so to the publisher's other streams: its sound to its
+// picture, and one simulcast layer to another.
+type SenderReport struct {
+	NTP uint64 // the publisher's clock, 32.32 fixed point seconds
+	RTP uint32
+}
+
+// at returns the stream's RTP timestamp at a moment on the publisher's clock.
+func (r SenderReport) at(ntp uint64, clock uint32) uint32 {
+	return r.RTP + uint32(int64(ntp-r.NTP)*int64(clock)>>32)
+}
+
+// SetSenderReport records a report for a layer. A report that implies a
+// clock far from the stream's own is taken for a mistake, unless the one
+// after it agrees with it: publishers do restart their encoders.
+func (t *Track) SetSenderReport(layer int, r SenderReport) {
+	if layer < 0 || layer >= media.MaxLayers || r.NTP == 0 {
+		return
+	}
+	if old := t.reports[layer].Load(); old != nil && t.Info.ClockRate > 0 {
+		if r.NTP == old.NTP {
+			return
+		}
+		seconds := float64(int64(r.NTP-old.NTP)) / (1 << 32)
+		ticks := float64(int32(r.RTP - old.RTP))
+		if rate := ticks / seconds / float64(t.Info.ClockRate); (rate < 0.8 || rate > 1.2) && !t.reportOdd[layer].Swap(true) {
+			return
+		}
+	}
+	t.reportOdd[layer].Store(false)
+	t.reports[layer].Store(&r)
+}
+
+// Report returns the latest sender report for a layer.
+func (t *Track) Report(layer int) (SenderReport, bool) {
+	if layer < 0 || layer >= media.MaxLayers {
+		return SenderReport{}, false
+	}
+	if r := t.reports[layer].Load(); r != nil {
+		return *r, true
+	}
+	return SenderReport{}, false
+}
+
+// LayerOffset returns what to add to a timestamp of one simulcast layer to
+// get the timestamp the same instant has on another. Each layer counts from
+// a starting point of its own; the publisher's reports are what relate them.
+func (t *Track) LayerOffset(from, onto int) (uint32, bool) {
+	a, ok1 := t.Report(from)
+	b, ok2 := t.Report(onto)
+	if !ok1 || !ok2 || t.Info.ClockRate == 0 {
+		return 0, false
+	}
+	return b.at(a.NTP, t.Info.ClockRate) - a.RTP, true
 }

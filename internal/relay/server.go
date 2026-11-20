@@ -304,7 +304,13 @@ func (d *downstream) state() message {
 	defer d.mu.RUnlock()
 	m := message{T: msgState, Hops: hops, Tracks: make([]wireTrack, 0, len(d.wires))}
 	for wire, t := range d.wires {
-		m.Tracks = append(m.Tracks, wireTrack{Wire: wire, TrackInfo: t.Info})
+		wt := wireTrack{Wire: wire, TrackInfo: t.Info}
+		for l := 0; l < media.MaxLayers; l++ {
+			if r, ok := t.Report(l); ok {
+				wt.Reports = append(wt.Reports, wireReport{Layer: l, NTP: r.NTP, RTP: r.RTP})
+			}
+		}
+		m.Tracks = append(m.Tracks, wt)
 	}
 	return m
 }

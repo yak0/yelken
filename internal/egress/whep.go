@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pion/rtcp"
 	"github.com/pion/sdp/v3"
 	"github.com/pion/webrtc/v4"
 
@@ -126,6 +127,7 @@ func (e *Egress) CloseAll() {
 // matters because WHEP has no renegotiation.
 type slot struct {
 	audio, video *Downtrack
+	clock        slotClock
 }
 
 // Viewer is one WHEP session.
@@ -279,6 +281,9 @@ func (e *Egress) HandlePost(w http.ResponseWriter, r *http.Request) {
 	for _, tr := range pc.GetTransceivers() {
 		if d := senders[tr.Sender()]; d != nil {
 			d.mid = tr.Mid()
+			if enc := tr.Sender().GetParameters().Encodings; len(enc) > 0 {
+				d.ssrc = uint32(enc[0].SSRC)
+			}
 			go d.readRTCP(tr.Sender())
 		}
 	}
@@ -589,9 +594,34 @@ func (v *Viewer) remoteAddr() (netip.AddrPort, bool) {
 	return netip.AddrPort{}, false
 }
 
+// reportEvery is how often a viewer is sent sender reports.
+const reportEvery = time.Second
+
+// sendReports sends the viewer a sender report for every stream that is
+// flowing. The node writes these itself rather than leave them to Pion,
+// whose reports can only say when a packet left this node.
+func (v *Viewer) sendReports(now int64) {
+	var pkts []rtcp.Packet
+	for i := range v.slots {
+		s := &v.slots[i]
+		for _, d := range []*Downtrack{s.audio, s.video} {
+			if d == nil {
+				continue
+			}
+			if sr := d.senderReport(now, &s.clock); sr != nil {
+				pkts = append(pkts, sr)
+			}
+		}
+	}
+	if len(pkts) > 0 {
+		v.pc.WriteRTCP(pkts)
+	}
+}
+
 func (v *Viewer) run() {
 	tick := time.NewTicker(tickEvery)
 	defer tick.Stop()
+	var reported int64
 	deadline := time.NewTimer(connectTimeout)
 	defer deadline.Stop()
 	for {
@@ -617,6 +647,10 @@ func (v *Viewer) run() {
 			}
 		}
 		v.sendState(now)
+		if now-reported >= int64(reportEvery) {
+			reported = now
+			v.sendReports(now)
+		}
 	}
 }
 

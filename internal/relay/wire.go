@@ -44,6 +44,10 @@ type message struct {
 type wireTrack struct {
 	Wire uint16 `json:"wire"`
 	hub.TrackInfo
+	// Reports are the publisher's latest sender reports, one per layer that
+	// has had one. They ride along with every state message, so a node
+	// further down knows them within a second or so of the origin.
+	Reports []wireReport `json:"reports,omitempty"`
 }
 
 // Every UDP datagram starts with a type byte and the 8-byte session id,
@@ -66,4 +70,10 @@ const (
 func putPrefix(b []byte, typ byte, session uint64) {
 	b[0] = typ
 	binary.BigEndian.PutUint64(b[1:], session)
+}
+
+type wireReport struct {
+	Layer int    `json:"layer"`
+	NTP   uint64 `json:"ntp"`
+	RTP   uint32 `json:"rtp"`
 }

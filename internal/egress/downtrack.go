@@ -38,6 +38,7 @@ type Downtrack struct {
 	local *webrtc.TrackLocalStaticRTP
 	clock uint32
 	mid   string
+	ssrc  uint32 // of the outgoing stream; set once negotiated
 
 	mu      sync.Mutex
 	src     *hub.Track
@@ -458,6 +459,77 @@ func (d *Downtrack) pad(out uint16) {
 	d.local.WriteRTP(&d.scratch)
 }
 
+// slotClock is the difference between this node's clock and the clock of
+// the publisher shown in a slot, as best the node can tell: the node's time
+// at which a piece of media arrived, less the publisher's time at which it
+// was captured. It is worked out once, from whichever of the slot's two
+// streams first has a sender report from the publisher, and then used for
+// both. What it is exactly does not matter. That it is the same for the
+// sound and the picture is the whole point.
+type slotClock struct {
+	publisher string
+	offset    int64 // nanoseconds
+	known     bool
+}
+
+const ntpEpoch = 2208988800 // seconds from 1900 to 1970
+
+func ntpToUnixNano(ntp uint64) int64 {
+	return (int64(ntp>>32)-ntpEpoch)*int64(time.Second) + int64((ntp&0xFFFFFFFF)*uint64(time.Second)>>32)
+}
+
+func unixNanoToNTP(ns int64) uint64 {
+	sec, frac := uint64(ns/int64(time.Second))+ntpEpoch, uint64(ns%int64(time.Second))
+	return sec<<32 | frac<<32/uint64(time.Second)
+}
+
+// senderReport tells the viewer what moment each of the stream's timestamps
+// stands for, which is what a player uses to keep sound and picture in
+// step. It returns nil if nothing is flowing.
+//
+// If the publisher's own report for the stream is known, the answer comes
+// from it: this timestamp was captured at this moment. Both streams of a
+// slot then describe one clock, the publisher's, and play in step as they
+// were captured. Without it the answer is the moment the media passed
+// through this node, which is what there was before: nearly right, but
+// video takes longer than audio to encode and send, and a player told only
+// when things arrived plays the picture late by the difference.
+func (d *Downtrack) senderReport(now int64, c *slotClock) *rtcp.SenderReport {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.src == nil || !d.started || d.cur < 0 || d.ssrc == 0 || now-d.lastAt > int64(5*time.Second) {
+		return nil
+	}
+	if c.publisher != d.src.Info.Publisher {
+		*c = slotClock{publisher: d.src.Info.Publisher}
+	}
+	// By arrival: the newest packet's timestamp, moved on by the time since.
+	ts := d.lastTS + uint32((now-d.lastAt)*int64(d.clock)/int64(time.Second))
+	layer := d.cur
+	if d.src.SVC() || d.kind == hub.Audio {
+		layer = 0
+	}
+	if r, ok := d.src.Report(layer); ok {
+		captured := func(source uint32) int64 { // on the publisher's clock
+			return ntpToUnixNano(r.NTP) + int64(int32(source-r.RTP))*int64(time.Second)/int64(d.clock)
+		}
+		if !c.known {
+			c.offset, c.known = d.lastAt-captured(d.lastTS-d.tsOff), true
+		}
+		// The source timestamp that "now" is on the publisher's clock.
+		source := r.RTP + uint32((now-c.offset-ntpToUnixNano(r.NTP))*int64(d.clock)/int64(time.Second))
+		// A report that puts the stream far from where its packets are is
+		// stale or wrong, and the arrival answer stands.
+		if off := int32(source + d.tsOff - ts); off > -int32(d.clock) && off < int32(d.clock) {
+			ts = source + d.tsOff
+		}
+	}
+	return &rtcp.SenderReport{
+		SSRC: d.ssrc, NTPTime: unixNanoToNTP(now), RTPTime: ts,
+		PacketCount: uint32(d.Packets.Load()), OctetCount: uint32(d.Bytes.Load()),
+	}
+}
+
 // padding is one byte of RTP padding: its own length.
 var padding = [1]byte{1}
 
@@ -492,7 +564,33 @@ func (d *Downtrack) restart(p *media.Packet) {
 		if p.Arrival <= d.lastAt || ticks == 0 {
 			ticks = 1
 		}
-		d.tsOff = d.lastTS + ticks - p.Header.Timestamp
+		out := d.lastTS + ticks
+		// That is the timestamp by arrival time, which is all there is to
+		// go on when a stream starts again from nowhere. Moving between
+		// simulcast layers there is something better. The layers are
+		// encodings of the same pictures, each counting from a starting
+		// point of its own, and the publisher's sender reports say how the
+		// counts relate. With them the new layer's timestamps go onto the
+		// old layer's timeline exactly, where arrival time would add
+		// however long the keyframe happened to take to get here, and shift
+		// the picture against the sound by that much for good.
+		if d.cur >= 0 && int(p.Layer) != d.cur && d.src != nil {
+			if delta, ok := d.src.LayerOffset(int(p.Layer), d.cur); ok {
+				// Believed only if it lands near where arrival time puts
+				// it; reports can be stale or wrong.
+				exact := p.Header.Timestamp + delta + d.tsOff
+				if off := int32(exact - out); off > -int32(d.clock) && off < int32(d.clock) {
+					out = exact
+					if int32(out-d.lastTS) <= 0 {
+						// The same picture as the last one sent from the
+						// old layer, or one before it. Timestamps must
+						// still move forward.
+						out = d.lastTS + 1
+					}
+				}
+			}
+		}
+		d.tsOff = out - p.Header.Timestamp
 	}
 	d.cur, d.target = int(p.Layer), int(p.Layer)
 	d.srcSSRC = p.Header.SSRC

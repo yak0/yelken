@@ -353,7 +353,7 @@ func (in *Ingest) HandlePost(w http.ResponseWriter, r *http.Request) {
 		bound: claims.Name, issued: claims.IssuedAt,
 		tracks: map[hub.Kind]*pubTrack{},
 	}
-	pc.OnTrack(func(remote *webrtc.TrackRemote, _ *webrtc.RTPReceiver) { p.onTrack(remote) })
+	pc.OnTrack(func(remote *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) { p.onTrack(remote, receiver) })
 	pc.OnConnectionStateChange(func(s webrtc.PeerConnectionState) {
 		switch s {
 		case webrtc.PeerConnectionStateConnected:
@@ -436,7 +436,7 @@ func negotiate(pc *webrtc.PeerConnection, offer string) (string, error) {
 	return pc.LocalDescription().SDP, nil
 }
 
-func (p *Publisher) onTrack(remote *webrtc.TrackRemote) {
+func (p *Publisher) onTrack(remote *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
 	kind := hub.Kind(remote.Kind().String())
 
 	p.mu.Lock()
@@ -484,6 +484,33 @@ func (p *Publisher) onTrack(remote *webrtc.TrackRemote) {
 		}
 	}
 	go p.read(remote, pt.t, uint8(layer))
+	go p.readReports(remote, receiver, pt.t, layer)
+}
+
+// readReports records the publisher's sender reports for one stream. They
+// say what moment on the publisher's clock each RTP timestamp stands for,
+// which is what lets a viewer play this publisher's sound and picture in
+// step, and lets a viewer be moved between simulcast layers without its
+// timestamps jumping.
+func (p *Publisher) readReports(remote *webrtc.TrackRemote, receiver *webrtc.RTPReceiver, t *hub.Track, layer int) {
+	rid, ssrc := remote.RID(), uint32(remote.SSRC())
+	for {
+		var pkts []rtcp.Packet
+		var err error
+		if rid != "" {
+			pkts, _, err = receiver.ReadSimulcastRTCP(rid)
+		} else {
+			pkts, _, err = receiver.ReadRTCP()
+		}
+		if err != nil {
+			return
+		}
+		for _, pkt := range pkts {
+			if sr, ok := pkt.(*rtcp.SenderReport); ok && sr.SSRC == ssrc {
+				t.SetSenderReport(layer, hub.SenderReport{NTP: sr.NTPTime, RTP: sr.RTPTime})
+			}
+		}
+	}
 }
 
 func (p *Publisher) read(remote *webrtc.TrackRemote, t *hub.Track, layer uint8) {

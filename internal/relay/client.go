@@ -229,10 +229,16 @@ func (c *Client) handleControl(m message) {
 	var added, removed []*hub.Track
 	for _, wt := range m.Tracks {
 		seen[wt.Wire] = true
-		if _, ok := c.rx[wt.Wire]; ok {
+		if rt, ok := c.rx[wt.Wire]; ok {
+			for _, r := range wt.Reports {
+				rt.t.SetSenderReport(r.Layer, hub.SenderReport{NTP: r.NTP, RTP: r.RTP})
+			}
 			continue
 		}
 		t := hub.NewTrack(wt.TrackInfo, false, c, c.hub.Pool)
+		for _, r := range wt.Reports {
+			t.SetSenderReport(r.Layer, hub.SenderReport{NTP: r.NTP, RTP: r.RTP})
+		}
 		c.rx[wt.Wire] = &rxTrack{t: t}
 		c.ids.Store(t, wt.Wire)
 		added = append(added, t)
