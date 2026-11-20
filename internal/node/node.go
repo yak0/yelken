@@ -56,6 +56,10 @@ type Config struct {
 	// from one node. Past that, new edges pull from an edge that already
 	// has the channel, so no node's relay work grows without bound.
 	RelayFanout int
+	// Rebalance is roughly how often a node pulling straight from an
+	// origin checks whether the origin is feeding more nodes than it
+	// should and, if so, moves to a relay.
+	Rebalance time.Duration
 
 	RTC rtc.Config
 
@@ -80,6 +84,9 @@ func (c *Config) defaults() {
 	}
 	if c.RelayFanout == 0 {
 		c.RelayFanout = 16
+	}
+	if c.Rebalance == 0 {
+		c.Rebalance = 30 * time.Second
 	}
 	if c.Workers == 0 {
 		c.Workers = runtime.GOMAXPROCS(0)
@@ -627,9 +634,6 @@ const (
 	relayPatience = 1500 * time.Millisecond
 	// directFor is how long a node then pulls only from the origin.
 	directFor = 15 * time.Second
-	// rebalanceEvery is roughly how often a node pulling from an origin
-	// checks whether it should move to a relay instead.
-	rebalanceEvery = 30 * time.Second
 )
 
 // pull keeps a channel flowing into this node. It is the self-healing loop:
@@ -641,6 +645,7 @@ func (n *Node) pull(ctx context.Context, c *hub.Channel, self *puller) {
 	reg := n.cfg.Registry
 	wait := time.Duration(0)
 	var directUntil time.Time
+	var moveTo string // a relay chosen while rebalancing, to be tried next
 	for {
 		select {
 		case <-ctx.Done():
@@ -659,8 +664,13 @@ func (n *Node) pull(ctx context.Context, c *hub.Channel, self *puller) {
 		if err != nil || !ok {
 			continue
 		}
-		if time.Now().After(directUntil) {
-			if relay, found := n.nearbyRelay(ctx, c.Name, up); found {
+		if moveTo != "" {
+			if relay, ok, err := reg.Node(ctx, moveTo); err == nil && ok {
+				up = relay
+			}
+			moveTo = ""
+		} else if time.Now().After(directUntil) {
+			if relay, found := n.nearbyRelay(ctx, c.Name, up, false); found {
 				up = relay
 			}
 		}
@@ -674,7 +684,8 @@ func (n *Node) pull(ctx context.Context, c *hub.Channel, self *puller) {
 		}
 		slog.Info("pulling channel", "node", n.cfg.ID, "channel", c.Name, "upstream", up.ID, "origin", owner)
 		self.connected.Store(true)
-		if !n.follow(ctx, c, client, owner, up.ID != owner) {
+		var good bool
+		if good, moveTo = n.follow(ctx, c, client, owner, up.ID != owner); !good {
 			directUntil = time.Now().Add(directFor)
 		}
 		self.connected.Store(false)
@@ -689,7 +700,17 @@ func (n *Node) pull(ctx context.Context, c *hub.Channel, self *puller) {
 // link and the rest feed off it. Or the origin may already be feeding as many
 // nodes as it should, in which case the tree grows a second level. Either
 // way the origin's work stops growing with the number of edges.
-func (n *Node) nearbyRelay(ctx context.Context, channel string, origin registry.NodeInfo) (registry.NodeInfo, bool) {
+//
+// A node choosing where to start spreads itself: of the relays nearest the
+// origin it takes the one feeding fewest. A node leaving an origin that is
+// over its fan-out chooses differently, because many are leaving at once and
+// they must not undo each other's work. It moves only to a node with a
+// lower ID, so two can never choose each other, and it takes the relay
+// already feeding most that still has room, so that the movers gather behind
+// a few relays and the rest are free to move in their turn. Spread out, each
+// mover would pin down a relay of its own and the origin would be left
+// feeding half of them.
+func (n *Node) nearbyRelay(ctx context.Context, channel string, origin registry.NodeInfo, rebalancing bool) (registry.NodeInfo, bool) {
 	distant := n.cfg.Region != "" && origin.Region != n.cfg.Region
 	full := origin.Downstreams >= n.cfg.RelayFanout
 	if !distant && !full {
@@ -704,12 +725,25 @@ func (n *Node) nearbyRelay(ctx context.Context, channel string, origin registry.
 	for _, m := range nodes {
 		hops, carries := m.Hops[channel]
 		// hops == 0 would be a node that thinks it is the channel's origin
-		// without being its registered owner; never feed from that.
-		if !carries || hops < 1 || m.ID == n.cfg.ID || m.ID == origin.ID || m.Region != n.cfg.Region ||
+		// without being its registered owner; never feed from that. Nor
+		// from a node already as deep as the tree goes.
+		if !carries || hops < 1 || hops >= maxRelayHops || m.ID == n.cfg.ID || m.ID == origin.ID || m.Region != n.cfg.Region ||
 			m.Draining || m.Overloaded || m.Downstreams >= n.cfg.RelayFanout {
 			continue
 		}
-		if hops < bestHops || (hops == bestHops && found && m.Downstreams < best.Downstreams) {
+		if rebalancing && m.ID >= n.cfg.ID {
+			continue
+		}
+		better := !found || hops < bestHops
+		if found && hops == bestHops {
+			switch {
+			case m.Downstreams != best.Downstreams:
+				better = (m.Downstreams > best.Downstreams) == rebalancing
+			default:
+				better = m.ID < best.ID
+			}
+		}
+		if better {
 			best, bestHops, found = m, hops, true
 		}
 	}
@@ -719,24 +753,25 @@ func (n *Node) nearbyRelay(ctx context.Context, channel string, origin registry.
 // follow blocks while the upstream connection is good. It returns true when
 // the connection simply ended or the channel moved to another origin, and
 // false when a relaying upstream proved useless: it has no media of its own,
-// or it sits too deep in the tree. While the registry is unreachable the
-// existing connection is kept.
-func (n *Node) follow(ctx context.Context, c *hub.Channel, client *relay.Client, owner string, viaRelay bool) bool {
-	check := time.NewTicker(time.Second)
+// or it sits too deep in the tree. If it ended because the node should move
+// off an over-subscribed origin, it also names the relay to move to. While
+// the registry is unreachable the existing connection is kept.
+func (n *Node) follow(ctx context.Context, c *hub.Channel, client *relay.Client, owner string, viaRelay bool) (ok bool, moveTo string) {
+	check := time.NewTicker(min(time.Second, n.cfg.Rebalance/4))
 	defer check.Stop()
 	started := time.Now()
-	rebalanceAt := started.Add(rebalanceEvery/2 + rand.N(rebalanceEvery))
+	rebalanceAt := started.Add(n.cfg.Rebalance/2 + rand.N(n.cfg.Rebalance))
 	for {
 		select {
 		case <-ctx.Done():
-			return true
+			return true, ""
 		case <-client.Done():
 			slog.Warn("upstream lost", "node", n.cfg.ID, "channel", c.Name)
-			return true
+			return true, ""
 		case <-check.C:
 			if now, ok, err := n.cfg.Registry.ChannelOwner(ctx, c.Name); err == nil && ok && now != owner {
 				slog.Info("channel moved", "node", n.cfg.ID, "channel", c.Name, "from", owner, "to", now)
-				return true
+				return true, ""
 			}
 			if !viaRelay {
 				// Connected straight to the origin. If the origin is
@@ -748,11 +783,11 @@ func (n *Node) follow(ctx context.Context, c *hub.Channel, client *relay.Client,
 				// push them a level deeper than the tree allows and cut
 				// their picture too.
 				if time.Now().After(rebalanceAt) && n.relay.Downstreams() == 0 {
-					rebalanceAt = time.Now().Add(rebalanceEvery/2 + rand.N(rebalanceEvery))
-					if up, ok, err := n.cfg.Registry.Node(ctx, owner); err == nil && ok {
-						if _, found := n.nearbyRelay(ctx, c.Name, up); found && up.Downstreams > n.cfg.RelayFanout {
-							slog.Info("origin is over its fan-out; moving to a relay", "node", n.cfg.ID, "channel", c.Name)
-							return true
+					rebalanceAt = time.Now().Add(n.cfg.Rebalance/2 + rand.N(n.cfg.Rebalance))
+					if up, ok, err := n.cfg.Registry.Node(ctx, owner); err == nil && ok && up.Downstreams > n.cfg.RelayFanout {
+						if relay, found := n.nearbyRelay(ctx, c.Name, up, true); found {
+							slog.Info("origin is over its fan-out; moving to a relay", "node", n.cfg.ID, "channel", c.Name, "relay", relay.ID)
+							return true, relay.ID
 						}
 					}
 				}
@@ -761,7 +796,7 @@ func (n *Node) follow(ctx context.Context, c *hub.Channel, client *relay.Client,
 			hops := client.UpstreamHops()
 			if hops+1 > maxRelayHops || (hops < 0 && time.Since(started) > relayPatience) {
 				slog.Warn("relay upstream is no use; going to the origin", "node", n.cfg.ID, "channel", c.Name, "upstream_hops", hops)
-				return false
+				return false, ""
 			}
 			if hops >= 0 {
 				started = time.Now() // it has media now; the patience clock restarts if it loses it

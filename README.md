@@ -90,6 +90,19 @@ closer to the origin than itself, and an upstream that turns out to have no
 media is abandoned for the origin after three seconds; together these keep two
 nodes from pulling from each other.
 
+When an origin takes over a channel every edge reaches it at the same moment,
+with nobody yet there to relay, and it ends up feeding all of them. They sort
+themselves out afterwards. At a random moment in each half-minute or so, an
+edge that is pulling from an origin over its fan-out, and that nobody pulls
+from in turn, moves to a relay. It moves only to a node with a lower ID, so
+two edges can never choose each other, and to the relay already feeding the
+most that still has room, so that the movers gather behind a few relays and
+leave the rest free to move in their turn. The moves stop when the origin is
+back within its fan-out. The limit is a target, not a wall: several edges
+choosing the same relay within one heartbeat can leave it feeding a few more
+than the number, and each move costs that edge's viewers a moment's
+interruption.
+
 **Viewers** (`internal/egress`). A viewer's connection is negotiated once with
 a fixed number of *slots*, each an audio and a video stream. Publishers are
 bound to slots as they come and go, so the SDP never changes; WHEP cannot
@@ -344,7 +357,10 @@ front of them. `Dockerfile` builds a small image with both binaries.
 - a viewer with no UDP at all receiving over TCP
 - the metrics endpoint
 - draining an edge and the viewer moving to another
-- the origin's fan-out limit sending a second edge to pull from the first
+- the origin's fan-out limit sending a second edge to pull from the first;
+  and six edges arriving at an origin at once with a fan-out of two, which
+  sort themselves into a tree with the origin feeding two and every viewer
+  still watching
 - a link too slow for two videos pausing the second and keeping both sounds
 - the light estimator against a simulated path: clean, jittery, overloaded,
   lossy, and a queue filling so slowly that only delay gives it away (that
@@ -571,8 +587,9 @@ These are known gaps, roughly in the order they matter:
   know what was revoked until it is back.
 - **Origin failover is not seamless.** Viewers lose their picture for about
   four seconds while the publisher finds the new origin.
-- **Moving off an over-subscribed origin** is written but not tested, and
-  each move costs that edge's viewers a moment's interruption.
+- **Moves within the relay tree are break-before-make.** An edge that
+  changes upstream, to rebalance or because its upstream went away, drops
+  the old link before the new one carries media.
 - **The relay port is only as safe as its network.** Unproven connections are
   limited and timed out, but someone who can reach the port can still keep
   most of that allowance busy. Keep it off the public internet.

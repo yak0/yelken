@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
@@ -111,6 +112,84 @@ func TestRelayFanout(t *testing.T) {
 	if o, e := origin.Stats().Downstreams, e1.Stats().Downstreams; o != 1 || e != 1 {
 		t.Errorf("origin feeds %d nodes and the first edge %d; want 1 and 1", o, e)
 	}
+}
+
+// Six edges all reach the origin at the same moment, as they do when an
+// origin has just taken over a channel, and its fan-out is two. Nobody was
+// there to relay, so all six pull directly. They must then sort themselves
+// into a tree: the origin left feeding no more than its fan-out, nobody more
+// than two links from it, and every edge's viewer still watching.
+func TestOriginShedsExcessEdges(t *testing.T) {
+	c := newCluster(t)
+	tree := func(cfg *node.Config) { cfg.RelayFanout, cfg.Rebalance = 2, time.Second }
+	origin := c.start("origin-1", true, false, tree)
+	var edges []*node.Node
+	for i := 1; i <= 6; i++ {
+		edges = append(edges, c.start(fmt.Sprintf("edge-%d", i), false, true, tree))
+	}
+	c.publish("crowd", "alice", 1)
+
+	vs := make([]*viewer, len(edges))
+	errs := make(chan error, len(edges))
+	for i, n := range edges {
+		go func() {
+			v, err := startViewer(t, n.URL()+"/whep/crowd", 1, nil)
+			vs[i] = v
+			errs <- err
+		}()
+	}
+	for range edges {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, v := range vs {
+		t.Cleanup(v.Close)
+	}
+	received := func(v *viewer) int { n, _, _ := v.video("alice").snapshot(0); return n }
+	eventually(t, 5*time.Second, "video on every edge", func() bool {
+		for _, v := range vs {
+			if received(v) < 10 {
+				return false
+			}
+		}
+		return true
+	})
+	before := origin.Stats().Downstreams
+	if before <= 2 {
+		t.Skipf("the origin feeds only %d nodes; the edges did not all arrive at once and the case under test did not arise", before)
+	}
+
+	eventually(t, 20*time.Second, "the origin to be feeding no more than its fan-out", func() bool {
+		o, _, _ := c.reg.Node(t.Context(), "origin-1")
+		return origin.Stats().Downstreams <= 2 && o.Downstreams <= 2
+	})
+	// Give the last mover time to settle, then everyone must be receiving.
+	time.Sleep(time.Second)
+	marks := make([]int, len(vs))
+	for i, v := range vs {
+		marks[i] = received(v)
+	}
+	eventually(t, 5*time.Second, "every viewer to be receiving after the moves", func() bool {
+		for i, v := range vs {
+			if received(v) < marks[i]+30 {
+				return false
+			}
+		}
+		return true
+	})
+	feeds := []int{origin.Stats().Downstreams}
+	for _, n := range edges {
+		info, _, _ := c.reg.Node(t.Context(), n.Stats().ID)
+		if hops := info.Hops["crowd"]; hops < 1 || hops > 2 {
+			t.Errorf("%s is %d links from the origin; want 1 or 2", info.ID, hops)
+		}
+		feeds = append(feeds, n.Stats().Downstreams)
+	}
+	if after := origin.Stats().Downstreams; after < 1 || after > 2 {
+		t.Errorf("the origin ended up feeding %d nodes; want 1 or 2", after)
+	}
+	t.Logf("the origin fed %d nodes and now feeds %d; origin and edges feed %v", before, feeds[0], feeds)
 }
 
 // Two publishers, and a link that can carry only one of their videos even at
