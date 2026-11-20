@@ -41,4 +41,6 @@ echo "node on CPUs $NODE_CPUS, generator on CPUs $GEN_CPUS"
 # shellcheck disable=SC2086
 docker run --rm --network "container:$name" --cpuset-cpus "$GEN_CPUS" -v yelken-bin:/out "$IMAGE" \
   /out/yelken-load -node http://127.0.0.1:8090 -steps "$STEPS" $LOAD_FLAGS 2>&1 | grep -v '^ice \|^turn \|^pc '
+docker exec "$name" curl -s http://127.0.0.1:8090/stats | tr ',' '\n' | grep -E 'estimator_|dropped_packets|resent_packets' | tr '\n' ' '
+echo
 wait

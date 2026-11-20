@@ -37,7 +37,7 @@ const nominalAudio = 40_000
 // going down follows the estimate, and going up is a trial: raise one step,
 // watch, and back off for longer each time a trial fails.
 type control struct {
-	est       *rtc.Estimator
+	est       rtc.Estimator
 	unlimited bool // the viewer sends no feedback; nothing to control
 	estimate  int
 

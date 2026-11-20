@@ -51,7 +51,7 @@ func (c *cluster) start(id string, origin, edge bool, tweak ...func(*node.Config
 	c.t.Helper()
 	cfg := node.Config{
 		ID: id, Origin: origin, Edge: edge, Secret: "test-secret", Registry: c.reg,
-		RTC:       rtc.Config{BindIP: "127.0.0.1", Loopback: true, VideoCodec: "vp8", DisableBWE: os.Getenv("NOBWE") != ""},
+		RTC:       rtc.Config{BindIP: "127.0.0.1", Loopback: true, VideoCodec: "vp8", DisableBWE: os.Getenv("NOBWE") != "", Estimator: os.Getenv("ESTIMATOR")},
 		Heartbeat: 100 * time.Millisecond, TTL: 400 * time.Millisecond,
 		PullLinger: 300 * time.Millisecond, KeyframeInterval: time.Second, Workers: 2,
 		Static: web.Files,

@@ -646,6 +646,10 @@ type Stats struct {
 	Downstreams int `json:"relay_downstreams"` // nodes pulling from this one
 	Pulling     int `json:"relay_pulling"`     // channels this node pulls from upstream
 
+	// What the lightweight estimators, if in use, have concluded so far.
+	EstimatorOveruses uint64 `json:"estimator_overuses"`
+	EstimatorLossy    uint64 `json:"estimator_lossy"`
+
 	// Of the whole process, which may hold more than this node.
 	CPUSeconds float64 `json:"cpu_seconds"`
 	HeapMB     float64 `json:"heap_mb"`
@@ -660,6 +664,7 @@ func (n *Node) Stats() Stats {
 		Channels: []ChannelStats{},
 	}
 	s.SentPackets, s.SentBytes, s.Resent = n.egress.Sent.Packets.Load(), n.egress.Sent.Bytes.Load(), n.egress.Sent.Resent.Load()
+	s.EstimatorOveruses, s.EstimatorLossy = rtc.LightOveruses.Load(), rtc.LightLossy.Load()
 	s.Downstreams = n.relay.Downstreams()
 	n.mu.Lock()
 	for _, p := range n.pullers {

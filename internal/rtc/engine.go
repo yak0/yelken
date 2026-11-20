@@ -26,6 +26,7 @@ type Config struct {
 	Loopback   bool     // advertise 127.0.0.1, for local testing
 	VideoCodec string   // vp8, h264, vp9 or av1; one codec for the whole cluster
 	DisableBWE bool     // do not estimate viewers' bandwidth; send whatever they ask for
+	Estimator  string   // "pion" (default) or "light"; see lightEstimator
 	Sockets    int      // sockets sharing the media port; 0 means one per CPU
 	TCPAddr    string   // listen address for media over TCP, e.g. ":443"; empty disables it
 	// BatchSends hands packets to the kernel many at a time. It only helps
@@ -57,12 +58,12 @@ type Engine struct {
 	// it to a callback with nothing to say which connection it belongs to.
 	// Creating viewers one at a time under this lock is what pairs them up.
 	viewerMu sync.Mutex
-	lastEst  *Estimator
+	lastEst  Estimator
 }
 
 // NewViewer creates a peer connection for a viewer together with its
 // bandwidth estimator, which is nil when estimation is disabled.
-func (e *Engine) NewViewer() (*webrtc.PeerConnection, *Estimator, error) {
+func (e *Engine) NewViewer() (*webrtc.PeerConnection, Estimator, error) {
 	e.viewerMu.Lock()
 	defer e.viewerMu.Unlock()
 	e.lastEst = nil
@@ -182,13 +183,18 @@ func New(cfg Config) (*Engine, error) {
 			if err != nil {
 				return nil, err
 			}
-			e.lastEst = &Estimator{bwe: bwe}
-			return e.lastEst, nil
+			est := &pionEstimator{bwe: bwe}
+			e.lastEst = est
+			return est, nil
 		})
 		if err != nil {
 			return nil, err
 		}
-		outReg.Add(factory)
+		if cfg.Estimator == "light" {
+			outReg.Add(&lightFactory{e})
+		} else {
+			outReg.Add(factory)
+		}
 	}
 	if err := webrtc.ConfigureRTCPReports(outReg); err != nil {
 		return nil, err

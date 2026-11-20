@@ -135,6 +135,18 @@ the same trials once the worker has caught up. Before it gets that far, a
 worker whose queue is merely lagging stops all upgrade trials for its viewers,
 since a trial at that moment would be paid for by all of them.
 
+**A second estimator, opt-in.** Pion's estimator keeps a list entry and a
+map entry for every packet sent to every viewer and runs several goroutines
+per viewer; a profile put it at about a fifth of a node's CPU.
+`-estimator light` replaces it with one written for this node
+(`internal/rtc/light.go`): the same delay-trend design, with each sent packet
+written into a fixed ring and everything else done only when feedback
+arrives. It cut the node's CPU by about a third in the load test. It is not
+the default because it has only been tried against simulated bottlenecks and
+loopback, and it decides everyone's picture quality. Its first version called
+congestion constantly under load, when nothing was wrong: it lacked the rule
+that packets arriving in a clump after being held back count as one arrival.
+
 **Retransmission memory is shared.** A viewer's stream remembers only which
 source packet each outgoing sequence number came from. NACKs are answered from
 the track's single packet history, so memory does not grow with the audience.
@@ -275,6 +287,10 @@ front of them. `Dockerfile` builds a small image with both binaries.
 - draining an edge and the viewer moving to another
 - the origin's fan-out limit sending a second edge to pull from the first
 - a link too slow for two videos pausing the second and keeping both sounds
+- the light estimator against a simulated path: clean, jittery, overloaded,
+  lossy, and a queue filling so slowly that only delay gives it away (that
+  last case fails if delay detection is switched off; the others do not,
+  which is how the gap in the first version of the test was found)
 - HTTPS on the node
 - hostile requests: bad names, junk and oversized offers, wrong methods, a
   publisher over the cap, admin endpoints without the token, then the kick
@@ -342,6 +358,14 @@ nothing lost. At 2000 the node was past what it could send and moved almost
 half its viewers to lower layers; nobody stalled, but 1.4% of packets were
 dropped on the way down.
 
+With five publishers on the channel, which is the case this was built for,
+400 viewers each took five videos on the top layer: 3.0 Gbit/s, no loss, 3 ms
+median and 18 ms 99th-percentile latency, on 3.3 of the six cores.
+
+With `-estimator light` (below) the same six cores carried 2000 viewers
+cleanly, 3.0 Gbit/s on 4.5 cores, and at 2500 kept 91% of viewers on the top
+layer with 0.5% loss, by which point the generator had run out of CPU too.
+
 What the load tests changed:
 
 - **One socket was a ceiling.** With a single UDP socket the node stopped at
@@ -357,10 +381,10 @@ What the load tests changed:
   that had fallen behind. They are now dropped after 150 ms, the node's
   viewers are stepped down, and upgrades stop before it gets that far.
 
-A profile at 1000 viewers after batching: about 20% of the node's time in
-system calls, 14% in memory allocation, 8% reading the clock, and roughly a
-fifth in the bandwidth estimator's per-packet bookkeeping, all but the first
-inside Pion.
+A profile at 1000 viewers after batching, with Pion's estimator: about 20% of
+the node's time in system calls, 14% in memory allocation, 8% reading the
+clock, and roughly a fifth in the estimator's per-packet bookkeeping, all but
+the first inside Pion.
 
 On macOS the same node costs about twice as much per viewer, nearly all of it
 the kernel's UDP send path, which cannot be batched there.
@@ -382,10 +406,10 @@ These are known gaps, roughly in the order they matter:
   parsed and rewritten. If the first packet of an upper layer arrives late at
   the keyframe where a viewer moves up, that viewer's picture can break until
   it asks for another keyframe.
-- **A lighter estimator.** About a fifth of a node's CPU on Linux goes to
-  the bandwidth estimator's per-packet bookkeeping inside Pion. Replacing it
-  is the largest remaining saving and the riskiest: it decides everyone's
-  picture quality.
+- **The light estimator on real networks.** It passes the simulated
+  bottleneck tests and the load test, and recovered more slowly than Pion's
+  in one of them (13 s against 5 s back to the top layer after a link
+  recovered). It has not met a real mobile or Wi-Fi link.
 - **UDP GSO**, which would cut the cost of sending further than `sendmmsg`.
 - **IPv6.** Media is IPv4 only.
 - **Viewer cost.** A viewer costs about 25 goroutines and half a megabyte of
