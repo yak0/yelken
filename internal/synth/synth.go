@@ -94,6 +94,10 @@ type Publisher struct {
 
 	PLIs [3]atomic.Int64 // keyframe requests received, per layer
 	Keys [3]atomic.Int64 // keyframes sent, per layer
+	// Off stops a simulcast layer being sent, as a browser's encoder does
+	// when it is short of CPU or uplink. Cleared, the layer starts again
+	// with a keyframe.
+	Off [3]atomic.Bool
 }
 
 // StartPublisher connects to a WHIP URL and starts sending audio and one
@@ -242,6 +246,10 @@ func start(api *webrtc.API, url string, rates []int, svc bool) (*Publisher, erro
 			case <-videoTick.C:
 				frame++
 				for i, track := range video {
+					if p.Off[i].Load() {
+						p.wantKey[i].Store(true)
+						continue
+					}
 					key := p.wantKey[i].Swap(false)
 					if key {
 						p.Keys[i].Add(1)

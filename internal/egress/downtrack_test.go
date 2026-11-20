@@ -135,3 +135,87 @@ func TestDowntrackContinuity(t *testing.T) {
 	d.SetMax(layerPaused)
 	expect(feed(2, 77, 204, 29000, true), false, "a paused stream forwards nothing")
 }
+
+// When the bandwidth limit drops below the layer being forwarded, that
+// layer stops at once and the lower one takes over at its keyframe, with
+// nothing missing from the numbering the viewer sees. A viewer choosing a
+// lower quality itself is not in trouble, and its higher layer plays on
+// until the switch.
+func TestDowngradeStopsTheHigherLayer(t *testing.T) {
+	pool := hub.NewPool(1, 16)
+	defer pool.Close()
+	src := hub.NewTrack(hub.TrackInfo{ID: "a/video", Publisher: "a", Kind: hub.Video}, true, nopSource{}, pool)
+	local, err := webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000}, "video", "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := newDowntrack(hub.Video, local, 90000, &Totals{})
+	d.Bind(src)
+	d.Enable()
+
+	arrival := time.Now().UnixNano()
+	seq := [3]uint16{100, 200, 300}
+	feed := func(layer uint8, key bool) (sent bool) {
+		arrival += int64(33 * time.Millisecond)
+		seq[layer]++
+		p := &media.Packet{
+			Header:  rtp.Header{SequenceNumber: seq[layer], Timestamp: uint32(seq[layer]) * 3000, SSRC: 10 + uint32(layer)},
+			Payload: make([]byte, 100), Layer: layer, Keyframe: key, Arrival: arrival,
+		}
+		src.Write(p)
+		before := d.Packets.Load()
+		d.WritePacket(src, p)
+		return d.Packets.Load() > before
+	}
+	climb := func() {
+		t.Helper()
+		feed(0, true)
+		feed(2, false)
+		d.Tick(arrival)
+		if !feed(2, true) || d.cur != 2 {
+			t.Fatalf("could not reach the top layer; on %d", d.cur)
+		}
+	}
+
+	climb()
+	last := d.lastSeq
+	d.SetLimit(0)
+	if feed(2, false) {
+		t.Error("the top layer went on being forwarded after the limit dropped below it")
+	}
+	if feed(0, false) {
+		t.Error("the lower layer was joined without a keyframe")
+	}
+	if !feed(0, true) || d.cur != 0 {
+		t.Fatalf("the lower layer's keyframe did not take over; on %d", d.cur)
+	}
+	if d.lastSeq != last+1 {
+		t.Errorf("the viewer's numbering went from %d to %d across the stop; want no gap", last, d.lastSeq)
+	}
+	if !feed(0, false) {
+		t.Error("the lower layer does not flow after taking over")
+	}
+
+	// The limit is raised again before the lower keyframe arrives: the
+	// higher layer was never left, and resumes.
+	d.SetLimit(2)
+	climb()
+	d.SetLimit(0)
+	if feed(2, false) {
+		t.Error("the top layer was forwarded while stopped")
+	}
+	d.SetLimit(2)
+	if !feed(2, false) {
+		t.Error("the top layer did not resume when the limit was raised again")
+	}
+
+	// The viewer's own choice does not stop anything.
+	d.SetMax(0)
+	d.Tick(arrival)
+	if !feed(2, false) {
+		t.Error("the top layer stopped when the viewer merely asked for less")
+	}
+	if !feed(0, true) || d.cur != 0 {
+		t.Errorf("the viewer's choice did not take effect at the lower layer's keyframe; on %d", d.cur)
+	}
+}

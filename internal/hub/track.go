@@ -47,7 +47,20 @@ type Source interface {
 }
 
 const (
-	layerTimeout   = 2 * time.Second
+	// A layer that has gone quiet is taken to have stopped. How long that
+	// takes depends on the layer: several frame intervals, so that a
+	// thirty-frame-a-second layer the publisher's encoder has dropped is
+	// noticed in about half a second (every viewer on it is looking at a
+	// frozen picture until then), while a screen share sending a frame a
+	// second is not written off between frames.
+	layerTimeout    = 2 * time.Second
+	layerTimeoutMin = 600 * time.Millisecond
+	framesMissed    = 6
+	// A layer above the lowest that stopped and has started again is not
+	// trusted at once. Browsers under pressure switch a layer off and on,
+	// and viewers who followed each change would climb, freeze and fall
+	// over and over.
+	reviveAfter    = 3 * time.Second
 	keyframeMinGap = 500 * time.Millisecond
 	upgradeMinGap  = 2 * time.Second
 	// A viewer can only ask for the last 512 packets it was sent, and a
@@ -67,12 +80,18 @@ type Track struct {
 
 	hist    [media.MaxLayers]*media.History
 	lastPkt [media.MaxLayers]atomic.Int64
-	lastReq [media.MaxLayers]atomic.Int64
-	packets [media.MaxLayers]atomic.Uint64
-	bytes   [media.MaxLayers]atomic.Uint64
-	ssrc    [media.MaxLayers]atomic.Uint32
-	svc     atomic.Bool
-	newest  [media.MaxLayers]atomic.Uint32 // highest sequence number seen, plus seenBit
+	// Per layer: the newest frame's timestamp and arrival, the usual time
+	// between frames, and when the layer last came back from a stop.
+	frameTS  [media.MaxLayers]atomic.Uint32
+	frameAt  [media.MaxLayers]atomic.Int64
+	frameGap [media.MaxLayers]atomic.Int64
+	revived  [media.MaxLayers]atomic.Int64
+	lastReq  [media.MaxLayers]atomic.Int64
+	packets  [media.MaxLayers]atomic.Uint64
+	bytes    [media.MaxLayers]atomic.Uint64
+	ssrc     [media.MaxLayers]atomic.Uint32
+	svc      atomic.Bool
+	newest   [media.MaxLayers]atomic.Uint32 // highest sequence number seen, plus seenBit
 
 	mu    sync.Mutex
 	sinks []atomic.Pointer[[]Sink] // one copy-on-write list per pool worker
@@ -130,7 +149,22 @@ func (t *Track) Write(p *media.Packet) {
 	if cur := t.newest[l].Load(); cur&seenBit == 0 || media.SeqNewer(p.Header.SequenceNumber, uint16(cur)) {
 		t.newest[l].Store(uint32(p.Header.SequenceNumber) | seenBit)
 	}
-	t.lastPkt[q].Store(p.Arrival)
+	if last := t.lastPkt[q].Swap(p.Arrival); last != 0 && p.Arrival-last >= t.timeout(int(q)) {
+		t.revived[q].Store(p.Arrival)
+	}
+	if ts := p.Header.Timestamp; t.frameTS[q].Swap(ts) != ts {
+		if at := t.frameAt[q].Swap(p.Arrival); at != 0 {
+			// Smoothed, and ignoring the long silences that are stops
+			// rather than frame intervals.
+			if gap := p.Arrival - at; gap > 0 && gap < int64(layerTimeout) {
+				if old := t.frameGap[q].Load(); old == 0 {
+					t.frameGap[q].Store(gap)
+				} else {
+					t.frameGap[q].Store((7*old + gap) / 8)
+				}
+			}
+		}
+	}
 	t.packets[q].Add(1)
 	t.bytes[q].Add(uint64(len(p.Payload) + rtpOverhead))
 	for w := range t.sinks {
@@ -211,13 +245,27 @@ func (t *Track) requestKeyframe(layer int, gap time.Duration) {
 	t.src.RequestKeyframe(t, layer)
 }
 
-// Active reports whether a layer has carried a packet recently.
+// timeout is how long a layer may be silent before it counts as stopped.
+func (t *Track) timeout(layer int) int64 {
+	gap := t.frameGap[layer].Load()
+	if t.Info.Kind != Video || gap == 0 {
+		return int64(layerTimeout) // audio sends nothing for long stretches of silence
+	}
+	return min(max(framesMissed*gap, int64(layerTimeoutMin)), int64(layerTimeout))
+}
+
+// Active reports whether a layer is carrying media: it has had a packet
+// recently and, if it had stopped, has been back for long enough to rely on.
 func (t *Track) Active(layer int, now int64) bool {
 	if layer < 0 || layer >= media.MaxLayers {
 		return false
 	}
 	last := t.lastPkt[layer].Load()
-	return last != 0 && now-last < int64(layerTimeout)
+	if last == 0 || now-last >= t.timeout(layer) {
+		return false
+	}
+	back := t.revived[layer].Load()
+	return layer == 0 || back == 0 || now-back >= int64(reviveAfter)
 }
 
 // ActiveLayers lists the layers currently carrying media, lowest first.
@@ -279,6 +327,11 @@ func (t *Track) sample(layer int, now int64) int {
 	switch {
 	case r.at == 0:
 		r.at, r.bytes = now, total
+	case t.revived[layer].Load() > r.at:
+		// The layer stopped and came back since the last sample. A figure
+		// taken across the gap would be next to nothing, and a layer priced
+		// at next to nothing is one the allocator hands out for free.
+		r.at, r.bytes, r.bps = now, total, 0
 	case now-r.at >= int64(time.Second):
 		r.bps = int(float64(total-r.bytes) * 8 * float64(time.Second) / float64(now-r.at))
 		r.at, r.bytes = now, total

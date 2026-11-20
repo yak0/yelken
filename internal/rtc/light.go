@@ -40,7 +40,8 @@ type lightEstimator struct {
 	ackSince int64
 	acked    float64 // bits per second
 
-	loss float64 // smoothed fraction of packets reported lost
+	loss     float64 // smoothed fraction of packets reported lost
+	cleanRun int     // reports in a row, of any size worth counting, with nothing lost
 
 	// Delay trend.
 	group, prev  burst
@@ -104,12 +105,16 @@ const (
 	thresholdMax   = 600.0
 	overuseTime    = 10.0 // ms the trend must stay above the threshold
 	ackWindow      = 300 * time.Millisecond
-	congestedFor   = 600 * time.Millisecond
-	lossLimit      = 0.10
-	lightMin       = 50_000.0
-	lightMax       = 50_000_000.0
-	lightStart     = 600_000.0
-	twccURI        = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"
+	// congestedFor is how long one overuse is reported for. It is a little
+	// longer than the interval the controller asks at, so that none is
+	// missed, and shorter than the time the controller wants congestion to
+	// last before it acts, so that one alone is not enough.
+	congestedFor = 300 * time.Millisecond
+	lossLimit    = 0.10
+	lightMin     = 50_000.0
+	lightMax     = 50_000_000.0
+	lightStart   = 600_000.0
+	twccURI      = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"
 )
 
 func newLightEstimator() *lightEstimator {
@@ -134,7 +139,11 @@ func (e *lightEstimator) HasFeedback() bool { return e.feedback.Load() }
 func (e *lightEstimator) Congested() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return (e.lastOveruse != 0 && e.clock()-e.lastOveruse < int64(congestedFor)) || e.loss > lossLimit
+	// Loss counts while it is still happening. The average takes several
+	// clean reports to come down after a burst, and a burst that is over
+	// is not a full path.
+	return (e.lastOveruse != 0 && e.clock()-e.lastOveruse < int64(congestedFor)) ||
+		(e.loss > lossLimit && e.cleanRun < 2)
 }
 
 // BindLocalStream records every outgoing packet's transport-wide sequence
@@ -257,6 +266,12 @@ func (e *lightEstimator) onFeedback(fb *rtcp.TransportLayerCC, now int64) {
 		// notice loss, and as long again to stop believing in it.
 		w := 0.2 * math.Min(float64(n)/10, 1)
 		e.loss = (1-w)*e.loss + w*float64(lost)/float64(n)
+		switch {
+		case lost > 0:
+			e.cleanRun = 0
+		case n >= 3:
+			e.cleanRun++
+		}
 		if e.loss > lossLimit {
 			LightLossy.Add(1)
 		}

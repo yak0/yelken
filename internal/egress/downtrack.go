@@ -42,10 +42,11 @@ type Downtrack struct {
 	mu      sync.Mutex
 	src     *hub.Track
 	enabled bool
-	max     int // highest layer the viewer wants; layerPaused stops the stream
-	limit   int // highest layer the viewer's connection can carry
-	cur     int // layer being forwarded, -1 before the first keyframe
-	target  int // layer to move to at its next keyframe
+	max     int  // highest layer the viewer wants; layerPaused stops the stream
+	limit   int  // highest layer the viewer's connection can carry
+	cur     int  // layer being forwarded, -1 before the first keyframe
+	target  int  // layer to move to at its next keyframe
+	held    bool // the layer being forwarded is above the limit and has been stopped; see SetLimit
 	srcSSRC uint32
 	// floor and runOut mark where the current run began, in source and in
 	// outgoing numbering, so that packets and NACKs from before it can be
@@ -147,7 +148,7 @@ func (d *Downtrack) Bind(t *hub.Track) {
 func (d *Downtrack) Unbind(t *hub.Track) {
 	d.mu.Lock()
 	if d.src == t {
-		d.src, d.cur, d.target = nil, -1, -1
+		d.src, d.cur, d.target, d.held = nil, -1, -1, false
 	}
 	d.mu.Unlock()
 }
@@ -173,13 +174,30 @@ func (d *Downtrack) SetMax(max int) {
 // SetLimit sets the highest layer the bandwidth controller allows. A
 // negative limit pauses the stream: the viewer's link cannot carry even its
 // lowest layer alongside the others.
+//
+// Lowering the limit below the layer being forwarded stops that layer at
+// once, before the lower one's keyframe has come. The limit comes down
+// because the link or the node cannot carry what is being sent; carrying on
+// for the half second a keyframe can take adds to the queue that is the
+// problem, and delays the sound along with the picture. The viewer sees the
+// last frame held for that moment instead. (A viewer choosing a lower
+// quality for itself, with SetMax, is different: nothing is wrong, so the
+// higher layer plays on until the switch.)
 func (d *Downtrack) SetLimit(limit int) {
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.limit = max(-1, min(limit, media.MaxLayers-1))
-	if d.limit < 0 && d.kind == hub.Video {
-		d.cur, d.target = -1, -1
+	if d.kind != hub.Video {
+		return
 	}
-	d.mu.Unlock()
+	if d.limit < 0 {
+		d.cur, d.target, d.held = -1, -1, false
+		return
+	}
+	d.held = d.cur > d.limit
+	if d.held {
+		d.retarget(time.Now().UnixNano()) // ask for the keyframe now, not at the next tick
+	}
 }
 
 // State reports the bound track, the forwarded layer, the viewer's wanted
@@ -196,6 +214,10 @@ func (d *Downtrack) State() (t *hub.Track, cur, max, limit int) {
 func (d *Downtrack) Tick(now int64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.retarget(now)
+}
+
+func (d *Downtrack) retarget(now int64) {
 	if d.src == nil || !d.enabled || d.max < 0 || d.limit < 0 || d.kind != hub.Video {
 		return
 	}
@@ -214,6 +236,9 @@ func (d *Downtrack) Tick(now int64) {
 		return
 	}
 	d.target = want
+	// Nothing lower to go to after all (the layers under the limit are not
+	// being sent), or scalable video, which drops layers without waiting.
+	d.held = d.held && want < d.cur && !d.src.SVC()
 	switch {
 	case want > d.cur:
 		d.src.RequestUpgradeKeyframe(want)
@@ -273,6 +298,8 @@ func (d *Downtrack) WritePacket(t *hub.Track, p *media.Packet) {
 		return
 	case d.fresh && media.SeqNewer(d.floor, seq):
 		return // a late packet from before the switch point
+	case d.held:
+		return // above what the link is allowed; waiting for the lower layer's keyframe
 	}
 	d.forward(p)
 }
@@ -451,6 +478,7 @@ func (d *Downtrack) catchUp(t *hub.Track, key *media.Packet) {
 // restart begins forwarding a new source stream at packet p, choosing
 // offsets so the outgoing stream continues without a gap.
 func (d *Downtrack) restart(p *media.Packet) {
+	d.held = false
 	if d.started {
 		d.seqOff = d.lastSeq + 1 - p.Header.SequenceNumber
 		// Capped at an hour: beyond a day the multiplication would

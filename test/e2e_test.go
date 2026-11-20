@@ -340,6 +340,67 @@ func TestBandwidthAdaptation(t *testing.T) {
 	t.Logf("back on the top layer %v after the link recovered", time.Since(restored).Round(100*time.Millisecond))
 }
 
+// A link that carries the middle layer and not the top one. The viewer
+// belongs on the middle layer. Trying the top now and then is right, and
+// each try that fails should cost only the try: back to the middle layer,
+// not through the lowest one, and a longer wait before the next. (Before
+// this was compared with LiveKit's allocator, a failed try was followed by a
+// new allocation from an estimate taken mid-try. With the light estimator
+// that landed on the lowest layer; climbing back to the middle then counted
+// as a success and reset the wait, and the viewer spent two fifths of its
+// time on the lowest layer.)
+func TestLinkBetweenLayers(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes a minute")
+	}
+	for _, estimator := range []string{"gcc", "light"} {
+		t.Run(estimator, func(t *testing.T) { linkBetweenLayers(t, estimator) })
+	}
+}
+
+func linkBetweenLayers(t *testing.T, estimator string) {
+	c := newCluster(t)
+	c.start("node-1", true, true, func(cfg *node.Config) { cfg.RTC.Estimator = estimator })
+	c.publishAt("mid", "alice", []int{100_000, 400_000, 1_200_000})
+	link := newThrottle(t)
+	link.rate.Store(700_000)
+	v := c.watchVia("mid", 1, link)
+
+	layer := func() int { s, _ := v.slot("alice"); return s.Layer }
+	eventually(t, 20*time.Second, "the middle layer", func() bool { return layer() == 1 })
+	time.Sleep(3 * time.Second) // let the first tries at the top pass
+
+	var samples, low, mid, top, tries int
+	last := layer()
+	for end := time.Now().Add(24 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		samples++
+		now := layer()
+		switch now {
+		case 0:
+			low++
+		case 1:
+			mid++
+		case 2:
+			top++
+		}
+		if now == 2 && last != 2 {
+			tries++
+		}
+		last = now
+	}
+	t.Logf("24s on a link between the middle and top layers: %d%% middle, %d%% top, %d%% lowest, %d tries at the top; estimate %d kbit/s",
+		mid*100/samples, top*100/samples, low*100/samples, tries, v.estimate.Load()/1000)
+	if mid*100 < samples*75 {
+		t.Errorf("on the middle layer only %d%% of the time; want at least 75%%", mid*100/samples)
+	}
+	if low*100 > samples*5 {
+		t.Errorf("on the lowest layer %d%% of the time; a failed try at the top should return to the middle", low*100/samples)
+	}
+	if tries > 4 {
+		t.Errorf("%d tries at the top layer in 24s; each failure should lengthen the wait", tries)
+	}
+}
+
 // With an auth secret set, publishing and watching need a token that grants
 // exactly that, on exactly that channel, and a token's name is the
 // publisher's identity whatever the client claims.

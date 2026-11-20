@@ -192,6 +192,46 @@ func TestOriginShedsExcessEdges(t *testing.T) {
 	t.Logf("the origin fed %d nodes and now feeds %d; origin and edges feed %v", before, feeds[0], feeds)
 }
 
+// A publisher's encoder drops its top simulcast layer, as browsers do when
+// short of CPU or uplink. Every viewer on that layer is looking at a frozen
+// picture until the node notices and moves them, so it has to notice in
+// well under the two seconds it once took. And when the layer comes back it
+// is not to be trusted at once: encoders switch layers off and on, and
+// viewers must not follow each change.
+func TestLayerStops(t *testing.T) {
+	c := newCluster(t)
+	c.start("node-1", true, true)
+	p := c.publish("drop", "alice", 3)
+	v := c.watch("drop", 1)
+	layer := func() int { s, _ := v.slot("alice"); return s.Layer }
+	received := func() int { n, _, _ := v.video("alice").snapshot(0); return n }
+	eventually(t, 15*time.Second, "the top layer", func() bool { return layer() == 2 })
+	time.Sleep(time.Second) // long enough for the node to learn the layer's frame rate
+
+	p.Off[2].Store(true)
+	stopped, mark := time.Now(), received()
+	eventually(t, 5*time.Second, "a move off the stopped layer, with video flowing again", func() bool {
+		return layer() == 1 && received() > mark+3
+	})
+	took := time.Since(stopped)
+	t.Logf("video flowing on the middle layer %v after the top layer stopped", took.Round(10*time.Millisecond))
+	if took > 1500*time.Millisecond {
+		t.Errorf("viewers of a stopped layer were left frozen for %v; want well under two seconds", took.Round(10*time.Millisecond))
+	}
+
+	p.Off[2].Store(false)
+	back := time.Now()
+	for time.Since(back) < 2*time.Second {
+		if layer() == 2 {
+			t.Fatalf("back on the top layer %v after it restarted; a layer that has just come back should not be trusted yet",
+				time.Since(back).Round(10*time.Millisecond))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	eventually(t, 15*time.Second, "a return to the top layer once it has stayed up", func() bool { return layer() == 2 })
+	t.Logf("back on the top layer %v after it restarted", time.Since(back).Round(100*time.Millisecond))
+}
+
 // Two publishers, and a link that can carry only one of their videos even at
 // the lowest layer. The second video is paused rather than both being
 // starved; both sounds keep playing; and the video comes back when the link

@@ -13,14 +13,30 @@ const (
 	// feedbackGrace is how long a viewer may go without sending transport
 	// feedback before it is assumed not to support it and left unlimited.
 	feedbackGrace = 2 * time.Second
-	// holdBase is the shortest wait between raising layers; a raise that is
-	// followed by congestion doubles the wait, up to holdMax.
+	// holdBase is the shortest wait between raising layers. A raise that is
+	// followed by congestion doubles the wait before the same level is
+	// tried again, up to holdMax.
 	holdBase = time.Second
-	holdMax  = 30 * time.Second
-	// probeWindow is how long after a raise congestion is blamed on it.
+	holdMax  = 2 * time.Minute
+	// probeWindow is how long after a raised layer starts flowing
+	// congestion is blamed on it.
 	probeWindow = 4 * time.Second
+	// switchPatience is how long a raise may wait for its keyframe before
+	// the trial is timed from the decision instead.
+	switchPatience = 8 * time.Second
+	// confirmAfter is how long the estimator must keep reporting congestion
+	// before layers are lowered for it. A layer is a large step, and one
+	// burst of loss or one late group of packets is not a reason to take
+	// it; a trial under way is the exception and is undone at the first
+	// sign.
+	confirmAfter = 500 * time.Millisecond
 	// downGap spaces out reductions so one bad second is not punished twice.
 	downGap = time.Second
+	// settle is how long after a failed trial is undone the path is left
+	// to recover. The queue the trial built takes a while to drain and the
+	// estimator goes on reporting it; lowering further for that would
+	// punish the layer that was working for what the trial did.
+	settle = 2 * time.Second
 )
 
 // nominalRate stands in for a layer's bitrate until it has been measured.
@@ -32,20 +48,70 @@ const nominalAudio = 40_000
 //
 // The estimator is trusted for two things only: noticing congestion, and
 // saying how much the path carried when it did. It is not trusted to say
-// that a higher layer would fit, because its estimate never rises far above
-// the current send rate and simulcast layers are several times apart. So
-// going down follows the estimate, and going up is a trial: raise one step,
-// watch, and back off for longer each time a trial fails.
+// that a higher layer would fit: simulcast layers are several times apart,
+// nothing above the current send rate has been tested, and one of the two
+// estimators lets its figure drift upwards without limit while the viewer
+// is sent less than it. So going down follows the estimate, and going up is
+// a trial: raise one step, watch, and if it fails go back to exactly where
+// things stood and wait longer before trying that level again.
 type control struct {
 	est       rtc.Estimator
 	unlimited bool // the viewer sends no feedback; nothing to control
 	estimate  int
 
-	hold          time.Duration
-	probing       bool
 	lastUp        int64
 	lastDown      int64
 	lastCongested int64
+	strainedSince int64 // start of the current unbroken run of congestion reports
+	settleUntil   int64 // congestion reports before this are a failed trial's aftermath
+
+	// A trial is a raise still being watched. trial holds the limits to go
+	// back to; trialAt is when the raised layers started flowing, zero
+	// while their keyframes are awaited; trialCost is what the raised
+	// allocation sends.
+	trial     []int
+	trialAt   int64
+	trialCost int
+
+	// ceiling is the send rate of the cheapest allocation known to fail,
+	// zero if none. hold is the wait before trying at or above it again.
+	// Raises below it wait only holdBase, and succeeding at them proves
+	// nothing about the ceiling: a link that carries the middle layer and
+	// not the top one would otherwise reset its own backoff every time it
+	// climbed back to the middle.
+	ceiling int
+	hold    time.Duration
+}
+
+// near reports whether a send rate reaches the ceiling, give or take what
+// layer bitrates wander by.
+func (c *control) near(cost int) bool { return c.ceiling > 0 && cost >= c.ceiling/10*9 }
+
+// endTrial closes the trial, if there is one, and returns the limits to go
+// back to when it failed. A trial that fails once its layers are flowing
+// sets the ceiling and lengthens the wait; one given up while still waiting
+// for a keyframe proved nothing either way.
+func (c *control) endTrial(failed bool) (before []int) {
+	if c.trial == nil {
+		return nil
+	}
+	before, flowing := c.trial, c.trialAt != 0
+	switch {
+	case failed && flowing && c.near(c.trialCost):
+		c.hold = min(c.hold*2, holdMax)
+		c.ceiling = min(c.ceiling, c.trialCost)
+	case failed && flowing:
+		// The first failure, or one lower than before: the link has less
+		// room than was thought, and the backoff starts again from there.
+		c.hold, c.ceiling = 2*holdBase, c.trialCost
+	case !failed && (c.ceiling == 0 || c.near(c.trialCost)):
+		c.hold, c.ceiling = holdBase, 0
+	}
+	c.trial = nil
+	if !failed {
+		return nil
+	}
+	return before
 }
 
 func (v *Viewer) setLimits(limits []int) {
@@ -92,6 +158,30 @@ func rateOr(t *hub.Track, layer int, now int64, fallback int) int {
 	return fallback
 }
 
+// sending is what the viewer is sent under a set of limits.
+func sending(ds []demand, limits []int, audio int) int {
+	total := audio
+	for i, d := range ds {
+		total += d.cost(limits[i])
+	}
+	return total
+}
+
+// landed reports whether every video stream has reached the layer its limit
+// allows, which after a raise means the keyframes it was waiting for have
+// come.
+func (v *Viewer) landed(ds []demand, limits []int) bool {
+	for i, s := range v.slots {
+		if s.video == nil {
+			continue
+		}
+		if t, cur, _, _ := s.video.State(); t != nil && cur < ds[i].effective(limits[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 // adapt runs on every viewer tick and moves the per-slot layer limits. There
 // are two reasons to lower them: the viewer's link is congested, which the
 // estimator reports, or this node is overloaded, which the viewer's worker
@@ -106,12 +196,28 @@ func (v *Viewer) adapt(now int64) {
 	}
 	ds, limits, audio := v.demands(now)
 
+	// A trial's clock starts when its layers are flowing, not when it was
+	// decided: the switch waits for a keyframe, which can take seconds, and
+	// a window counted from the decision could close before the higher
+	// layer had sent a packet.
+	if c.trial != nil && c.trialAt == 0 && (v.landed(ds, limits) || now-c.lastUp >= int64(switchPatience)) {
+		c.trialAt = now
+	}
+	if c.trial != nil && c.trialAt != 0 && now-c.trialAt >= int64(probeWindow) {
+		c.endTrial(false) // it held
+	}
+
 	if v.e.o.Hub.Pool.Behind(v.worker, now) {
 		// The node cannot keep up. Dropping packets hurts every viewer on
 		// this worker at random; lowering layers costs each a little
 		// quality and brings the load down for certain. Viewers act on a
 		// coin flip so that they do not all move in the same instant.
-		c.failTrial(now)
+		c.lastCongested = now
+		if before := c.endTrial(true); before != nil {
+			c.lastDown = now
+			v.setLimits(before)
+			return
+		}
 		if now-c.lastDown >= int64(downGap) && rand.IntN(2) == 0 && stepDown(ds, limits) {
 			c.lastDown = now
 			v.setLimits(limits)
@@ -138,13 +244,33 @@ func (v *Viewer) adapt(now int64) {
 	default:
 		c.unlimited = false
 		c.estimate = c.est.Target()
-		budget = c.estimate - audio
+		sent := sending(ds, limits, audio)
 		if c.est.Congested() {
-			c.failTrial(now)
-			if now-c.lastDown < int64(downGap) {
+			if c.strainedSince == 0 {
+				c.strainedSince = now
+			}
+			c.lastCongested = now
+			if before := c.endTrial(true); before != nil {
+				// A raise is being tried, so the cause is known. Go back
+				// to where things stood, at once, rather than work out a
+				// new allocation from an estimate measured mid-trial,
+				// which can land a layer lower than where the trial began.
+				c.lastDown, c.settleUntil, c.strainedSince = now, now+int64(settle), 0
+				v.setLimits(before)
 				return
 			}
-			fit := allocate(budget, ds, nil)
+			if now < c.settleUntil {
+				c.strainedSince = 0
+				return
+			}
+			if now-c.strainedSince < int64(confirmAfter) || now-c.lastDown < int64(downGap) {
+				return
+			}
+			// What the path carried, by the estimator's account, but never
+			// more than a little under what is being sent: the path is
+			// congested at this rate, whatever the estimate says, and the
+			// reduction has to be real.
+			fit := allocate(min(c.estimate, sent/100*85)-audio, ds, nil)
 			changed := false
 			for i := range limits {
 				if fit[i] < limits[i] {
@@ -157,19 +283,19 @@ func (v *Viewer) adapt(now int64) {
 			}
 			return
 		}
+		c.strainedSince = 0
+		// The estimate confirms what is being sent and a little more. It
+		// has seen nothing beyond that.
+		budget = min(c.estimate, sent/2*3) - audio
 	}
 
-	if c.probing && now-c.lastUp >= int64(probeWindow) {
-		// The last raise held. Trials can be frequent again.
-		c.probing, c.hold = false, holdBase
+	if c.trial != nil {
+		return // one raise at a time
 	}
 	if v.e.o.Hub.Pool.Busy(v.worker) {
 		// The node is close to its limit. Nobody moves up until it has
 		// room: a trial now would be paid for by every viewer on this
 		// worker, in dropped packets.
-		return
-	}
-	if now-c.lastUp < int64(c.hold) || now-c.lastCongested < int64(c.hold) {
 		return
 	}
 	// Take whatever the estimate already covers; if that is nothing, try
@@ -184,9 +310,17 @@ func (v *Viewer) adapt(now int64) {
 	if !raised {
 		raised = stepUp(ds, next)
 	}
+	cost := sending(ds, next, audio)
+	if raised {
+		wait := holdBase
+		if c.near(cost) {
+			wait = c.hold
+		}
+		raised = now-c.lastUp >= int64(wait) && now-c.lastCongested >= int64(wait)
+	}
 	switch {
 	case raised:
-		c.lastUp, c.probing = now, true
+		c.trial, c.trialAt, c.trialCost, c.lastUp = current, 0, cost, now
 		v.setLimits(next)
 	case !sameLimits(current, limits):
 		// Nothing to raise, but a layer or a publisher has gone and the
@@ -203,14 +337,4 @@ func sameLimits(a, b []int) bool {
 		}
 	}
 	return true
-}
-
-// failTrial records trouble. If it follows a recent raise, that raise is
-// blamed and the wait before the next one doubles.
-func (c *control) failTrial(now int64) {
-	c.lastCongested = now
-	if c.probing && now-c.lastUp < int64(probeWindow) {
-		c.hold = min(c.hold*2, holdMax)
-		c.probing = false
-	}
 }
