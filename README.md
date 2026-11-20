@@ -179,8 +179,12 @@ down, the higher layer stops at once rather than playing on until the lower
 one's keyframe; the link is full, and another half second at three times the
 rate would only add to the queue and delay the sound with it.
 
-Going up is a trial: raise one stream one layer and watch for four seconds
-from the moment the higher layer starts to flow. If congestion follows, the
+Going up is a trial. A viewer whose link has given no trouble for a minute,
+or ever, is tried on everything at once: most links carry the top layer, and
+climbing to it a step at a time costs a keyframe's wait per step, at every
+join and after every failover. A viewer with a level it is known to fail at
+is raised one stream, one layer. Either way the raise is watched for four
+seconds from the moment the higher layer starts to flow. If congestion follows, the
 viewer goes back to exactly where it was, the path is left two seconds to
 drain, and the wait before that level is tried again doubles, from two
 seconds up to two minutes. The wait belongs to the level that failed.

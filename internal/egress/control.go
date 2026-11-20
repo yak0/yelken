@@ -32,6 +32,9 @@ const (
 	confirmAfter = 500 * time.Millisecond
 	// downGap spaces out reductions so one bad second is not punished twice.
 	downGap = time.Second
+	// calmFor is how long a link must have been free of congestion for a
+	// viewer to be tried on every layer at once rather than one step.
+	calmFor = time.Minute
 	// settle is how long after a failed trial is undone the path is left
 	// to recover. The queue the trial built takes a while to drain and the
 	// estimator goes on reporting it; lowering further for that would
@@ -314,6 +317,19 @@ func (v *Viewer) adapt(now int64) {
 	}
 	if !raised {
 		raised = stepUp(ds, next)
+		// A viewer whose link has given no trouble for a good while, or
+		// ever, and has no level it is known to fail at, is tried on
+		// everything at once. Most links carry the top layer, and climbing
+		// to it a step at a time means a keyframe's wait per step: several
+		// seconds of a worse picture than the link could carry, for every
+		// viewer, at every join and after every failover. If the guess is
+		// wrong the trial fails like any other, the viewer is put back
+		// where it was within a second, and from then on it climbs
+		// one step at a time under the ceiling that failure set.
+		if raised && c.ceiling == 0 && (c.lastCongested == 0 || now-c.lastCongested >= int64(calmFor)) {
+			for stepUp(ds, next) {
+			}
+		}
 	}
 	cost := sending(ds, next, audio)
 	if raised {
