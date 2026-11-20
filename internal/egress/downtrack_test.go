@@ -349,3 +349,54 @@ func TestReportsToViewersFollowThePublisher(t *testing.T) {
 		pool.Close()
 	}
 }
+
+// A worker that falls behind drops packets before they reach its viewers'
+// streams. The viewers ask for them again, and those requests have to be
+// answerable though the stream never saw the packets go by.
+func TestNackForAPacketTheWorkerDropped(t *testing.T) {
+	pool := hub.NewPool(1, 16)
+	defer pool.Close()
+	src := hub.NewTrack(hub.TrackInfo{ID: "a/video", Publisher: "a", Kind: hub.Video}, true, nopSource{}, pool)
+	local, _ := webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000}, "video", "s")
+	d := newDowntrack(hub.Video, local, 90000, &Totals{})
+	d.Bind(src)
+	d.Enable()
+	var sent []uint16
+	d.trace = func(h *rtp.Header) { sent = append(sent, h.SequenceNumber) }
+
+	arrival := time.Now().UnixNano()
+	feed := func(seq uint16, key, dropped bool) {
+		arrival += int64(33 * time.Millisecond)
+		p := &media.Packet{
+			Header: rtp.Header{SequenceNumber: seq, Timestamp: uint32(seq) * 3000, SSRC: 10}, Payload: make([]byte, 100),
+			Keyframe: key, Arrival: arrival,
+		}
+		src.Write(p) // into the track's history, as always
+		if !dropped {
+			d.WritePacket(src, p)
+		}
+	}
+	feed(500, true, false)
+	first := d.lastSeq
+	feed(501, false, false)
+	feed(502, false, true) // the worker dropped it
+	feed(503, false, true)
+	feed(504, false, false)
+	if d.lastSeq != first+4 {
+		t.Fatalf("the viewer's numbering should leave room for what it missed: %d, want %d", d.lastSeq, first+4)
+	}
+
+	sent = nil
+	d.retransmit(first + 2)
+	d.retransmit(first + 3)
+	if len(sent) != 2 || sent[0] != first+2 || sent[1] != first+3 {
+		t.Errorf("asked for the two dropped packets, got %v; want %d and %d", sent, first+2, first+3)
+	}
+	sent = nil
+	d.retransmit(first + 2) // again at once: rationed like any other
+	d.retransmit(first + 9) // not sent yet
+	d.retransmit(first - 3) // before the stream began
+	if len(sent) != 0 {
+		t.Errorf("resent %v for requests that should be ignored", sent)
+	}
+}

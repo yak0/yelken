@@ -622,13 +622,30 @@ func (d *Downtrack) retransmit(out uint16) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	e := &d.seqMap[out%seqMapSize]
-	if !e.filled || e.out != out || d.src == nil || d.cur < 0 {
+	if d.src == nil || d.cur < 0 {
 		return
 	}
 	// Packets from before the last layer switch or source restart are of no
 	// use: the viewer's decoder has already restarted at a later keyframe.
 	if d.runFresh && media.SeqNewer(d.runOut, out) {
 		return
+	}
+	if !e.filled || e.out != out {
+		// Never sent. That is what happens to a packet an overloaded
+		// worker dropped before it got here, and the viewer is asking for
+		// exactly those. Within a run the outgoing number is the source's
+		// plus a constant, so the packet can still be found. Not for
+		// scalable video, where the difference changes packet by packet.
+		behind := d.lastSeq - out
+		if !d.started || behind == 0 || behind >= seqMapSize/2 || (d.kind == hub.Video && d.src.SVC()) {
+			return
+		}
+		src := out - d.seqOff
+		p := d.src.Lookup(d.cur, src, d.srcSSRC)
+		if p == nil {
+			return
+		}
+		*e = seqEntry{out: out, src: src, ssrc: d.srcSSRC, tsOff: d.tsOff, layer: uint8(d.cur), filled: true, marker: p.Header.Marker}
 	}
 	now := time.Now().UnixNano()
 	if e.resent >= resendMaxTries || now-e.resentAt < int64(resendMinGap) {

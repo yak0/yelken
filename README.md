@@ -581,6 +581,10 @@ were defects here, and are fixed:
   numbering of scalable video**: a viewer above the lowest layer got a hole
   for each padding packet, and one on the lowest could lose a whole late
   picture.
+- **A packet an overloaded worker dropped could not be asked for again**,
+  though the code said viewers recover those by retransmission: a request
+  was answered only for packets the viewer's stream had seen go by. This one
+  the reviewer noticed in passing; it has nothing to do with LiveKit.
 - **Keyframe requests lost their kind crossing the relay**, so the origin
   could not space the ones that are only for moving up. (The test written
   for this passes on the old code too: with four edges the difference did
