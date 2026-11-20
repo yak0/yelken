@@ -44,9 +44,10 @@ func main() {
 		relayAdv   = flag.String("relay-advertise", "", "relay address other nodes dial (default: derived from -relay)")
 		secret     = flag.String("secret", "", "cluster secret shared by all nodes")
 		authSecret = flag.String("auth-secret", "", "secret that signs publish and view tokens; empty lets anyone publish and watch")
-		adminToken = flag.String("admin-token", "", "token required by /admin, /stats and /metrics")
+		adminToken = flag.String("admin-token", "", "token for /stats, /metrics and the router's /nodes; without one the /admin endpoints are off")
 		redisURL   = flag.String("redis", "", "redis:// URL of the shared registry; empty keeps it in memory (single process only)")
 		udpPort    = flag.Int("rtc-udp", 7882, "UDP port for all WebRTC media")
+		ipv6       = flag.Bool("rtc-ipv6", false, "also serve WebRTC media over IPv6, on the same UDP port number")
 		tcpAddr    = flag.String("rtc-tcp", "", "also accept WebRTC media over TCP on this address, e.g. :443, for viewers whose networks block UDP")
 		publicIPs  = flag.String("public-ip", "", "comma separated public IPs to advertise to clients")
 		loopback   = flag.Bool("loopback", false, "advertise 127.0.0.1 to clients, for local testing")
@@ -95,6 +96,7 @@ func main() {
 	if has["router"] {
 		rt := router.New(reg)
 		rt.Static = web.Files
+		rt.AdminToken = *adminToken
 		srv := httpx.Server(rt.Handler())
 		srv.Addr = *routerAddr
 		go func() {
@@ -128,7 +130,7 @@ func main() {
 			RelayAddr: *relayAddr, RelayAdvertise: *relayAdv, Secret: *secret,
 			AuthSecret: *authSecret, AdminToken: *adminToken, MaxPublishers: *maxPubs,
 			TLSCert: *tlsCert, TLSKey: *tlsKey, RelayFanout: *fanout, Heartbeat: *heartbeat,
-			RTC:   rtc.Config{UDPPort: *udpPort, PublicIPs: ips, Loopback: *loopback, VideoCodec: *codec, DisableBWE: *noBWE, TCPAddr: *tcpAddr, NoBatchSends: *noBatch, Estimator: *estimator},
+			RTC:   rtc.Config{UDPPort: *udpPort, PublicIPs: ips, Loopback: *loopback, VideoCodec: *codec, DisableBWE: *noBWE, TCPAddr: *tcpAddr, NoBatchSends: *noBatch, Estimator: *estimator, IPv6: *ipv6},
 			Slots: *slots, MaxViewers: *maxViewers, KeyframeInterval: *keyframes,
 			Registry: reg, Static: web.Files,
 		})
@@ -139,7 +141,17 @@ func main() {
 
 	sig := make(chan os.Signal, 2)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	<-sig
+	var gone <-chan struct{}
+	if n != nil {
+		gone = n.Done()
+	}
+	select {
+	case <-sig:
+	case <-gone:
+		// Drained through the admin endpoint: there is nothing left to
+		// serve, so do not sit there holding the port.
+		return
+	}
 	if n != nil {
 		slog.Info("draining; signal again to stop immediately")
 		done := make(chan struct{})

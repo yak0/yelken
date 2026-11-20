@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/sdp/v3"
@@ -24,6 +25,8 @@ import (
 
 const (
 	connectTimeout = 20 * time.Second
+	messageGap     = 100 * time.Millisecond
+	maxBuffered    = 64 << 10
 	tickEvery      = 250 * time.Millisecond
 )
 
@@ -113,6 +116,8 @@ type Viewer struct {
 	notify chan struct{}
 	stop   chan struct{}
 	ctl    control // touched only by the run goroutine
+
+	lastMessage atomic.Int64
 
 	mu          sync.Mutex
 	dc          *webrtc.DataChannel
@@ -220,11 +225,13 @@ func (e *Egress) HandlePost(w http.ResponseWriter, r *http.Request) {
 	// Register and subscribe before negotiating, so that Close always has a
 	// complete session to undo. Nothing is forwarded until the connection is
 	// up and the downtracks are enabled.
+	// Subscribed first, then registered: once it is in the map anyone may
+	// close it, and Close has to find a complete session to undo.
+	v.ch.Acquire()
+	v.ch.Subscribe(v)
 	e.mu.Lock()
 	e.viewers[v.id] = v
 	e.mu.Unlock()
-	v.ch.Acquire()
-	v.ch.Subscribe(v)
 
 	answer, err := negotiate(pc, string(offer))
 	if err != nil {
@@ -352,10 +359,16 @@ func (v *Viewer) onConnected() {
 		return
 	}
 	if addr, ok := v.remoteAddr(); ok {
-		v.mu.Lock()
-		v.route = addr
-		v.mu.Unlock()
 		v.e.o.Engine.Route(addr, v.worker)
+		v.mu.Lock()
+		closed := v.closed
+		if !closed {
+			v.route = addr
+		}
+		v.mu.Unlock()
+		if closed {
+			v.e.o.Engine.Unroute(addr) // Close has already been and gone
+		}
 	}
 	for _, s := range v.slots {
 		if s.audio != nil {
@@ -383,7 +396,7 @@ func (v *Viewer) remoteAddr() (netip.AddrPort, bool) {
 		if err != nil {
 			continue
 		}
-		return netip.AddrPortFrom(ip.Unmap(), pair.Remote.Port), true
+		return netip.AddrPortFrom(ip.Unmap().WithZone(""), pair.Remote.Port), true
 	}
 	return netip.AddrPort{}, false
 }
@@ -462,7 +475,9 @@ func (v *Viewer) sendState(now int64) {
 		v.lastState = string(b)
 	}
 	v.mu.Unlock()
-	if dc != nil && !same {
+	// A client that does not read is not sent more: the messages would
+	// only pile up in memory here.
+	if dc != nil && !same && dc.BufferedAmount() < maxBuffered {
 		dc.SendText(string(b))
 	}
 }
@@ -486,6 +501,12 @@ func (v *Viewer) onMessage(data []byte) {
 		Max  int    `json:"max"`
 	}
 	if len(data) > 256 || json.Unmarshal(data, &m) != nil || m.Type != "layer" {
+		return
+	}
+	// A person changes quality a few times a minute. Anything faster is a
+	// client trying to keep this viewer's loop busy.
+	now := time.Now().UnixNano()
+	if last := v.lastMessage.Swap(now); now-last < int64(messageGap) {
 		return
 	}
 	if d := v.downtrack(hub.Video, m.Slot); d != nil {

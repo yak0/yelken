@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"runtime"
@@ -109,6 +110,7 @@ type Node struct {
 
 	draining atomic.Bool
 	killed   atomic.Bool
+	done     chan struct{}
 
 	lastDropped atomic.Uint64
 	cancel      context.CancelFunc
@@ -161,7 +163,7 @@ func Start(cfg Config) (*Node, error) {
 		cfg.RelayAdvertise = relayLn.Addr().String()
 	}
 
-	n := &Node{cfg: cfg, engine: engine, pullers: map[*hub.Channel]*puller{}}
+	n := &Node{cfg: cfg, engine: engine, pullers: map[*hub.Channel]*puller{}, done: make(chan struct{})}
 	n.ctx, n.cancel = context.WithCancel(context.Background())
 	n.hub = hub.New(hub.NewPool(cfg.Workers, 8192))
 	n.hub.OnDemand = n.onDemand
@@ -173,6 +175,12 @@ func Start(cfg Config) (*Node, error) {
 	go n.relay.Serve()
 	if cfg.AuthSecret == "" {
 		slog.Warn("no auth secret: anyone who can reach this node can publish and watch")
+	}
+	if cfg.Secret != "" && len(cfg.Secret) < 16 {
+		// Each side of a relay link sends a keyed hash to prove it knows
+		// the secret. Against a short secret, whoever receives one can
+		// simply try them all.
+		slog.Warn("cluster secret is short; use at least 16 random characters")
 	}
 	if cfg.Secret == "" {
 		slog.Warn("no cluster secret: any machine that can reach the relay port can pull this node's streams")
@@ -265,21 +273,30 @@ func (n *Node) routes() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
 	// Everything below tells or changes things about the whole node, so it
 	// is behind the admin token when one is set.
-	admin := func(h http.HandlerFunc) http.HandlerFunc {
+	// Reading the node's state needs the admin token if one is set.
+	// Changing it (draining, kicking) needs one to be set at all: without a
+	// token those endpoints are off, not open.
+	guard := func(mutates bool, h http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			httpx.CORS(w, r)
-			if t := n.cfg.AdminToken; t != "" && subtle.ConstantTimeCompare([]byte(auth.FromRequest(r)), []byte(t)) != 1 {
+			t := n.cfg.AdminToken
+			if t == "" && mutates {
+				http.Error(w, "admin endpoints are disabled: start the node with -admin-token", http.StatusForbidden)
+				return
+			}
+			if t != "" && subtle.ConstantTimeCompare([]byte(auth.FromRequest(r)), []byte(t)) != 1 {
 				http.Error(w, "admin token required", http.StatusUnauthorized)
 				return
 			}
 			h(w, r)
 		}
 	}
-	mux.HandleFunc("GET /stats", admin(func(w http.ResponseWriter, r *http.Request) {
+	admin := func(h http.HandlerFunc) http.HandlerFunc { return guard(true, h) }
+	mux.HandleFunc("GET /stats", guard(false, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(n.Stats())
 	}))
-	mux.HandleFunc("GET /metrics", admin(n.metrics))
+	mux.HandleFunc("GET /metrics", guard(false, n.metrics))
 	mux.HandleFunc("POST /admin/drain", admin(func(w http.ResponseWriter, _ *http.Request) {
 		go n.Drain(30 * time.Second)
 		w.WriteHeader(http.StatusAccepted)
@@ -346,18 +363,54 @@ func (n *Node) info() registry.NodeInfo {
 // failure-detection mechanism.
 func (n *Node) beat() {
 	ctx, cancel := context.WithTimeout(n.ctx, n.cfg.Heartbeat)
-	defer cancel()
-	if err := n.cfg.Registry.PutNode(ctx, n.info(), n.cfg.TTL); err != nil {
+	err := n.cfg.Registry.PutNode(ctx, n.info(), n.cfg.TTL)
+	cancel()
+	if err != nil {
 		slog.Warn("registry heartbeat failed; continuing with existing sessions", "err", err)
 		return
 	}
+
+	// Claims are refreshed for every channel with a publisher session, even
+	// one that has not sent media yet, or the claim made when it connected
+	// could lapse while it is still starting up.
+	names := map[string]bool{}
+	for _, name := range n.ingest.Channels() {
+		names[name] = true
+	}
 	for _, c := range n.hub.Channels() {
 		if c.HasLocal() {
-			if owner, err := n.cfg.Registry.ClaimChannel(ctx, c.Name, n.cfg.ID, n.cfg.TTL); err == nil && owner != n.cfg.ID {
-				slog.Warn("channel is owned by another origin", "channel", c.Name, "owner", owner)
-			}
+			names[c.Name] = true
 		}
 	}
+	// Each claim gets its own time allowance and they run side by side.
+	// Done one after another under a single deadline, a slow registry would
+	// refresh the first few channels and let the rest expire every time.
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, 16)
+	for name := range names {
+		wg.Add(1)
+		slots <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-slots }()
+			ctx, cancel := context.WithTimeout(n.ctx, n.cfg.Heartbeat)
+			owner, err := n.cfg.Registry.ClaimChannel(ctx, name, n.cfg.ID, n.cfg.TTL)
+			cancel()
+			if err != nil || owner == n.cfg.ID {
+				return
+			}
+			// Another origin holds the channel. That can happen when the
+			// registry was unreachable and both took publishers. Edges only
+			// follow the registered owner, so the publishers here are
+			// invisible; send them away, and when they reconnect the
+			// router will take them to the owner.
+			if kicked := n.ingest.Kick(name, ""); kicked > 0 {
+				slog.Warn("channel belongs to another origin; disconnected its publishers here so they rejoin there",
+					"channel", name, "owner", owner, "publishers", kicked)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func (n *Node) heartbeat() {
@@ -422,6 +475,9 @@ const (
 	relayPatience = 1500 * time.Millisecond
 	// directFor is how long a node then pulls only from the origin.
 	directFor = 15 * time.Second
+	// rebalanceEvery is roughly how often a node pulling from an origin
+	// checks whether it should move to a relay instead.
+	rebalanceEvery = 30 * time.Second
 )
 
 // pull keeps a channel flowing into this node. It is the self-healing loop:
@@ -495,7 +551,9 @@ func (n *Node) nearbyRelay(ctx context.Context, channel string, origin registry.
 	bestHops, found := maxRelayHops, false
 	for _, m := range nodes {
 		hops, carries := m.Hops[channel]
-		if !carries || m.ID == n.cfg.ID || m.ID == origin.ID || m.Region != n.cfg.Region ||
+		// hops == 0 would be a node that thinks it is the channel's origin
+		// without being its registered owner; never feed from that.
+		if !carries || hops < 1 || m.ID == n.cfg.ID || m.ID == origin.ID || m.Region != n.cfg.Region ||
 			m.Draining || m.Overloaded || m.Downstreams >= n.cfg.RelayFanout {
 			continue
 		}
@@ -515,6 +573,7 @@ func (n *Node) follow(ctx context.Context, c *hub.Channel, client *relay.Client,
 	check := time.NewTicker(time.Second)
 	defer check.Stop()
 	started := time.Now()
+	rebalanceAt := started.Add(rebalanceEvery/2 + rand.N(rebalanceEvery))
 	for {
 		select {
 		case <-ctx.Done():
@@ -528,6 +587,20 @@ func (n *Node) follow(ctx context.Context, c *hub.Channel, client *relay.Client,
 				return true
 			}
 			if !viaRelay {
+				// Connected straight to the origin. If the origin is
+				// feeding more nodes than it should, which is what happens
+				// when every edge reconnects at once after a failover, move
+				// to a relay. The check comes at a random moment so that
+				// the edges do not all leave together.
+				if time.Now().After(rebalanceAt) {
+					rebalanceAt = time.Now().Add(rebalanceEvery/2 + rand.N(rebalanceEvery))
+					if up, ok, err := n.cfg.Registry.Node(ctx, owner); err == nil && ok {
+						if _, found := n.nearbyRelay(ctx, c.Name, up); found && up.Downstreams > n.cfg.RelayFanout {
+							slog.Info("origin is over its fan-out; moving to a relay", "node", n.cfg.ID, "channel", c.Name)
+							return true
+						}
+					}
+				}
 				continue
 			}
 			hops := client.UpstreamHops()
@@ -547,6 +620,10 @@ func (n *Node) follow(ctx context.Context, c *hub.Channel, client *relay.Client,
 // once they have left or the grace period ends.
 func (n *Node) Drain(grace time.Duration) {
 	if n.draining.Swap(true) {
+		// A drain is already under way, started by the admin endpoint or a
+		// signal. Wait for it rather than return at once: the caller is
+		// about to exit the process, and that must not cut the drain short.
+		<-n.done
 		return
 	}
 	n.beat()
@@ -557,6 +634,9 @@ func (n *Node) Drain(grace time.Duration) {
 	}
 	n.Close()
 }
+
+// Done is closed when the node has shut down, however that came about.
+func (n *Node) Done() <-chan struct{} { return n.done }
 
 // Close shuts down cleanly and removes the node from the registry.
 func (n *Node) Close() { n.shutdown(true) }
@@ -598,6 +678,7 @@ func (n *Node) shutdown(clean bool) {
 	n.mux.Close()
 	n.engine.Close()
 	n.hub.Pool.Close()
+	close(n.done)
 }
 
 // Pool is the node's fan-out worker pool.

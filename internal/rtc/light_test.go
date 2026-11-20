@@ -27,6 +27,7 @@ type path struct {
 
 	congestedTicks, ticks int
 	dropped               int
+	clockOffset           float64 // ms added to arrival times: the viewer's clock, not ours
 }
 
 type arrival struct {
@@ -78,14 +79,26 @@ func (p *path) run(seconds float64, bitrate float64) {
 			if a.at > nowMs {
 				break
 			}
-			p.rec.Record(2, a.seq, int64(a.at*1000))
+			p.rec.Record(2, a.seq, int64((a.at+p.clockOffset)*1000))
 			n++
 		}
 		p.inFlight = p.inFlight[n:]
 		if ms%100 == 99 {
-			for _, pkt := range p.rec.BuildFeedbackPacket() {
-				if fb, ok := pkt.(*rtcp.TransportLayerCC); ok {
-					p.est.onFeedback(fb, p.now)
+			// Through the wire format and back, as it would arrive: that
+			// is where the reference time is cut to 24 bits.
+			for _, built := range p.rec.BuildFeedbackPacket() {
+				raw, err := built.Marshal()
+				if err != nil {
+					continue
+				}
+				pkts, err := rtcp.Unmarshal(raw)
+				if err != nil {
+					continue
+				}
+				for _, pkt := range pkts {
+					if fb, ok := pkt.(*rtcp.TransportLayerCC); ok {
+						p.est.onFeedback(fb, p.now)
+					}
 				}
 			}
 			p.ticks++
@@ -178,4 +191,26 @@ func TestLightEstimator(t *testing.T) {
 			t.Errorf("congested %.0f%% of the time with 1%% loss, which is ordinary", share*100)
 		}
 	})
+}
+
+// The viewer's reference clock is 24 bits wide and wraps every twelve days.
+// A session that crosses the wrap must keep detecting congestion: left
+// unhandled, every later packet looks as if it arrived before the ones
+// already seen, and delay is never measured again.
+func TestLightEstimatorSurvivesReferenceWrap(t *testing.T) {
+	p := newPath(10_000_000, 2, 0)
+	// Start the viewer's clock five seconds before its reference time wraps.
+	p.clockOffset = (1<<24)*64 - 5000 - float64(p.now)/1e6
+	p.run(10, 1_500_000) // crosses the wrap half way
+	if share := p.congestedShare(); share > 0 {
+		t.Fatalf("congested %.0f%% of the time on a clean path across the wrap", share*100)
+	}
+	p.capacity = 1_300_000
+	p.run(1.5, 1_500_000)
+	if p.dropped != 0 {
+		t.Fatalf("the simulated queue overflowed (%d drops); the test is not testing delay", p.dropped)
+	}
+	if share := p.congestedShare(); share == 0 {
+		t.Error("growing delay went unnoticed after the reference time wrapped")
+	}
 }

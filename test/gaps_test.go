@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"yelken/internal/node"
+	"yelken/internal/synth"
 )
 
 func writeCert(t *testing.T) (certFile, keyFile string) {
@@ -159,4 +160,33 @@ func TestPauseWhenNothingFits(t *testing.T) {
 	eventually(t, 40*time.Second, "bob's video to come back", func() bool {
 		return state("bob").Layer >= 0 && state("bob").Limit >= 0
 	})
+}
+
+// An encoder that lists its simulcast layers highest first says so, and the
+// origin numbers them the right way round: a new viewer starts on the layer
+// that is actually the smallest.
+func TestHighFirstLayerOrder(t *testing.T) {
+	c := newCluster(t)
+	c.start("node-1", true, true)
+	// The synthetic publisher's first layer is its largest here.
+	p, err := synth.StartPublisher(clientAPI(), c.whip("order", "alice")+"&layers=high-first", []int{900_000, 300_000, 100_000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	v := c.watch("order", 1)
+	eventually(t, 5*time.Second, "video", func() bool {
+		n, _, _ := v.video("alice").snapshot(0)
+		return n > 5
+	})
+	slot, _ := v.slot("alice")
+	v.setMax(slot.Slot, 0)
+	eventually(t, 5*time.Second, "the lowest layer", func() bool { s, _ := v.slot("alice"); return s.Layer == 0 })
+	before := v.video("alice").hits()
+	time.Sleep(500 * time.Millisecond)
+	after := v.video("alice").hits()
+	// The publisher's third stream (index 2) is its 100 kbit/s one.
+	if after[2] == before[2] || after[0] != before[0] {
+		t.Errorf("on the node's lowest layer the viewer got the publisher's streams %v -> %v; want only its third, the smallest", before, after)
+	}
 }

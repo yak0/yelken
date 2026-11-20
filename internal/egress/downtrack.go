@@ -47,9 +47,17 @@ type Downtrack struct {
 	cur     int // layer being forwarded, -1 before the first keyframe
 	target  int // layer to move to at its next keyframe
 	srcSSRC uint32
-	floor   uint16 // first source sequence number of the current run
-	runOut  uint16 // first outgoing sequence number of the current run
-	resend  int    // bytes of retransmission allowance left
+	// floor and runOut mark where the current run began, in source and in
+	// outgoing numbering, so that packets and NACKs from before it can be
+	// told apart. Sequence numbers are 16 bits and wrap: a mark more than
+	// half the number space behind would start to look as if it were ahead
+	// and everything would be mistaken for old. So each mark is dropped
+	// (fresh, runFresh) once the stream is safely past it.
+	floor    uint16
+	runOut   uint16
+	fresh    bool
+	runFresh bool
+	resend   int // bytes of retransmission allowance left
 
 	seqOff  uint16
 	tsOff   uint32
@@ -99,6 +107,10 @@ type seqEntry struct {
 
 const srcRingSize = 512
 
+// markSpan is how far a stream must run past a mark before the mark is
+// dropped: further than any late packet or NACK can reach back.
+const markSpan = 2048
+
 // srcEntry records what was decided for one source sequence number. When
 // packets are dropped from the middle of a stream, the distance between a
 // source number and its outgoing number changes over time, so a packet that
@@ -108,6 +120,7 @@ type srcEntry struct {
 	seq   uint16
 	off   uint16
 	state uint8
+	limit int8 // the layer being forwarded when the number was held
 }
 
 const (
@@ -224,7 +237,7 @@ func (d *Downtrack) WritePacket(t *hub.Track, p *media.Packet) {
 	case d.kind == hub.Audio:
 		if d.cur < 0 || d.srcSSRC != ssrc {
 			d.restart(p)
-		} else if media.SeqNewer(d.floor, seq) {
+		} else if d.fresh && media.SeqNewer(d.floor, seq) {
 			return
 		}
 	case p.Scalable && t.SVC():
@@ -257,7 +270,7 @@ func (d *Downtrack) WritePacket(t *hub.Track, p *media.Packet) {
 		d.forward(p)
 		d.catchUp(t, p)
 		return
-	case media.SeqNewer(d.floor, seq):
+	case d.fresh && media.SeqNewer(d.floor, seq):
 		return // a late packet from before the switch point
 	}
 	d.forward(p)
@@ -267,6 +280,9 @@ func (d *Downtrack) WritePacket(t *hub.Track, p *media.Packet) {
 func (d *Downtrack) forward(p *media.Packet) {
 	if media.SeqNewer(p.Header.SequenceNumber, d.high) {
 		d.high = p.Header.SequenceNumber
+	}
+	if d.fresh && p.Header.SequenceNumber-d.floor > markSpan && media.SeqNewer(p.Header.SequenceNumber, d.floor) {
+		d.fresh = false // nothing from before the run can still be on its way
 	}
 	d.forwardAt(p, d.seqOff, p.Header.Marker)
 }
@@ -283,6 +299,9 @@ func (d *Downtrack) forwardAt(p *media.Packet, off uint16, marker bool) {
 		d.lastSeq, d.lastTS, d.lastAt = out, ts, p.Arrival
 	}
 	d.started = true
+	if d.runFresh && out-d.runOut > markSpan && media.SeqNewer(out, d.runOut) {
+		d.runFresh = false // every number a NACK can still name is in this run
+	}
 	*e = seqEntry{out: out, src: seq, ssrc: p.Header.SSRC, tsOff: d.tsOff, layer: p.Layer, filled: true, marker: marker}
 	d.resend = min(d.resend+len(p.Payload)/resendShare, resendBurst)
 	d.write(p, out, ts, marker)
@@ -330,8 +349,11 @@ func (d *Downtrack) svcPacket(p *media.Packet) {
 			return
 		}
 		e.state = srcDone
-		if int(p.Spatial) <= d.cur {
-			d.forwardAt(p, e.off, d.endsPicture(p))
+		// Judged by the layer that was being forwarded at its place in
+		// the stream, not the one being forwarded now: its picture's other
+		// packets were kept or dropped by that rule.
+		if int(p.Spatial) <= int(e.limit) {
+			d.forwardAt(p, e.off, p.Header.Marker || (p.End && int(p.Spatial) == int(e.limit)))
 		} else {
 			d.pad(seq + e.off)
 		}
@@ -343,7 +365,7 @@ func (d *Downtrack) svcPacket(p *media.Packet) {
 		d.srcRing = [srcRingSize]srcEntry{}
 	} else {
 		for g := d.high + 1; g != seq; g++ {
-			d.srcRing[g%srcRingSize] = srcEntry{seq: g, off: d.seqOff, state: srcReserved}
+			d.srcRing[g%srcRingSize] = srcEntry{seq: g, off: d.seqOff, state: srcReserved, limit: int8(d.cur)}
 		}
 	}
 	d.high = seq
@@ -387,6 +409,11 @@ func (d *Downtrack) endsPicture(p *media.Packet) bool {
 func (d *Downtrack) pad(out uint16) {
 	d.scratch.Header = rtp.Header{Version: 2, Padding: true, SequenceNumber: out, Timestamp: d.lastTS}
 	d.scratch.Payload = padding[:]
+	if media.SeqNewer(out, d.lastSeq) {
+		// The number is used now. A run that restarted from an older
+		// lastSeq would send its first packet under this same number.
+		d.lastSeq = out
+	}
 	if d.trace != nil {
 		d.trace(&d.scratch.Header)
 	}
@@ -419,7 +446,10 @@ func (d *Downtrack) catchUp(t *hub.Track, key *media.Packet) {
 func (d *Downtrack) restart(p *media.Packet) {
 	if d.started {
 		d.seqOff = d.lastSeq + 1 - p.Header.SequenceNumber
-		ticks := uint32((p.Arrival - d.lastAt) * int64(d.clock) / int64(time.Second))
+		// Capped at an hour: beyond a day the multiplication would
+		// overflow, and the viewer only needs the gap to be plausible.
+		idle := min(p.Arrival-d.lastAt, int64(time.Hour))
+		ticks := uint32(idle * int64(d.clock) / int64(time.Second))
 		if p.Arrival <= d.lastAt || ticks == 0 {
 			ticks = 1
 		}
@@ -427,8 +457,8 @@ func (d *Downtrack) restart(p *media.Packet) {
 	}
 	d.cur, d.target = int(p.Layer), int(p.Layer)
 	d.srcSSRC = p.Header.SSRC
-	d.floor = p.Header.SequenceNumber
-	d.runOut = p.Header.SequenceNumber + d.seqOff
+	d.floor, d.fresh = p.Header.SequenceNumber, true
+	d.runOut, d.runFresh = p.Header.SequenceNumber+d.seqOff, true
 	d.high = p.Header.SequenceNumber - 1
 	d.srcRing = [srcRingSize]srcEntry{}
 }
@@ -460,7 +490,7 @@ func (d *Downtrack) retransmit(out uint16) {
 	}
 	// Packets from before the last layer switch or source restart are of no
 	// use: the viewer's decoder has already restarted at a later keyframe.
-	if media.SeqNewer(d.runOut, out) {
+	if d.runFresh && media.SeqNewer(d.runOut, out) {
 		return
 	}
 	now := time.Now().UnixNano()

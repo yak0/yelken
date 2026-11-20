@@ -45,9 +45,10 @@ type Client struct {
 	encMu sync.Mutex
 	enc   *json.Encoder
 
-	mu  sync.Mutex
-	rx  map[uint16]*rxTrack
-	ids sync.Map // *hub.Track -> wire id, read on the keyframe path
+	mu     sync.Mutex
+	closed bool
+	rx     map[uint16]*rxTrack
+	ids    sync.Map // *hub.Track -> wire id, read on the keyframe path
 
 	upHops atomic.Int32
 
@@ -168,6 +169,7 @@ func (c *Client) Close() {
 		c.conn.Close()
 		c.mux.unregister(c.session)
 		c.mu.Lock()
+		c.closed = true
 		var gone []*hub.Track
 		for wire, rt := range c.rx {
 			gone = append(gone, rt.t)
@@ -214,9 +216,15 @@ func (c *Client) handleControl(m message) {
 	if m.T != msgState {
 		return
 	}
+	c.mu.Lock()
+	if c.closed {
+		// Close won the race with a state message already on its way in.
+		// Acting on it would re-publish tracks nobody will ever remove.
+		c.mu.Unlock()
+		return
+	}
 	c.upHops.Store(int32(m.Hops))
 	c.ch.SetUpstreamHops(m.Hops)
-	c.mu.Lock()
 	seen := map[uint16]bool{}
 	var added, removed []*hub.Track
 	for _, wt := range m.Tracks {
@@ -279,8 +287,8 @@ func (c *Client) loop() {
 	}
 }
 
-func (c *Client) handleDatagram(typ byte, body []byte, _ netip.AddrPort) {
-	if typ != dgMedia {
+func (c *Client) handleDatagram(typ byte, body []byte, from netip.AddrPort) {
+	if typ != dgMedia || from != c.upstream {
 		return
 	}
 	body, _, err := c.seal.open(typ, c.session, body)

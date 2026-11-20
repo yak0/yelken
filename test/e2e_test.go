@@ -3,6 +3,7 @@ package e2e
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
@@ -647,4 +648,42 @@ func TestSVCOverLossyRelay(t *testing.T) {
 	if hits[0] == 0 || hits[1] == 0 {
 		t.Errorf("layers received %v; the lower two should both be flowing", hits)
 	}
+}
+
+// A viewer with only IPv6 gets the stream over IPv6.
+func TestViewerOverIPv6(t *testing.T) {
+	if probe, err := net.ListenPacket("udp6", "[::1]:0"); err != nil {
+		t.Skip("no IPv6 loopback on this machine")
+	} else {
+		probe.Close()
+	}
+	c := newCluster(t)
+	c.start("node-1", true, true, func(cfg *node.Config) { cfg.RTC.IPv6 = true })
+	c.publish("six", "alice", 1)
+
+	v, err := startViewerWith(t, synth.APIOver(false, webrtc.NetworkTypeUDP6), c.whep("six"), 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(v.Close)
+	eventually(t, 8*time.Second, "video over IPv6", func() bool {
+		n, _, _ := v.video("alice").snapshot(0)
+		return n > 30
+	})
+	pair, err := v.pc.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
+	if err != nil || pair == nil {
+		t.Fatalf("no selected candidate pair: %v", err)
+	}
+	if !strings.Contains(pair.Remote.Address, ":") {
+		t.Errorf("connected to %s, want an IPv6 address", pair.Remote.Address)
+	}
+	if _, missing, _ := v.video("alice").snapshot(5); missing != 0 {
+		t.Errorf("%d packets missing over IPv6", missing)
+	}
+	// An IPv4 viewer on the same node is unaffected.
+	v4 := c.watch("six", 1)
+	eventually(t, 5*time.Second, "video over IPv4 alongside", func() bool {
+		n, _, _ := v4.video("alice").snapshot(0)
+		return n > 10
+	})
 }

@@ -31,19 +31,28 @@ async function connect() {
     : await navigator.mediaDevices.getUserMedia({ audio: true, video: { width: 1280, height: 720 } });
   $('preview').srcObject = media;
   pc = new RTCPeerConnection();
+  window.yelkenPC = pc; // for inspecting the connection from the console
   pc.addTransceiver(media.getAudioTracks()[0], { direction: 'sendonly' });
   // By default, three simulcast layers, lowest first: that order is how the
   // origin numbers them. With ?svc=L3T3_KEY (or another scalability mode) the
   // layers go inside one stream instead, which needs a cluster started with
   // -video-codec vp9.
-  const svc = params.get('svc');
+  //
+  // ?mode=L1T3 sets a scalability mode on each simulcast layer. Chrome needs
+  // that before it will send VP9 or AV1 as simulcast at all; without it,
+  // it sends only the first, lowest layer. ?simulcast=0 sends one layer.
+  const svc = params.get('svc'), mode = params.get('mode');
+  const layers = [
+    { rid: 'q', scaleResolutionDownBy: 4, maxBitrate: 150_000 },
+    { rid: 'h', scaleResolutionDownBy: 2, maxBitrate: 500_000 },
+    { rid: 'f', maxBitrate: 1_500_000 },
+  ];
+  if (mode) layers.forEach((l) => (l.scalabilityMode = mode));
   pc.addTransceiver(media.getVideoTracks()[0], {
     direction: 'sendonly',
-    sendEncodings: svc ? [{ scalabilityMode: svc, maxBitrate: 2_000_000 }] : [
-      { rid: 'q', scaleResolutionDownBy: 4, maxBitrate: 150_000 },
-      { rid: 'h', scaleResolutionDownBy: 2, maxBitrate: 500_000 },
-      { rid: 'f', maxBitrate: 1_500_000 },
-    ],
+    sendEncodings: svc ? [{ scalabilityMode: svc, maxBitrate: 2_000_000 }]
+      : params.get('simulcast') === '0' ? [{ maxBitrate: 1_500_000 }]
+      : layers,
   });
   const me = pc;
   pc.onconnectionstatechange = () => {

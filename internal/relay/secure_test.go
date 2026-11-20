@@ -135,3 +135,43 @@ func testSealers(t *testing.T, key []byte) (up, down *sealer) {
 	}
 	return up, down
 }
+
+func TestReplayWindow(t *testing.T) {
+	var w replayWindow
+	step := func(n uint64, want bool, why string) {
+		t.Helper()
+		if got := w.accept(n); got != want {
+			t.Errorf("accept(%d) = %v, want %v: %s", n, got, want, why)
+		}
+	}
+	step(0, false, "zero is never a valid datagram number")
+	step(1, true, "first")
+	step(1, false, "the same number again")
+	step(5, true, "ahead, skipping some")
+	step(3, true, "one of the skipped numbers arriving late")
+	step(3, false, "and again")
+	step(5, false, "the newest again")
+	step(5+replaySize, true, "a jump of a whole window")
+	step(5, false, "now too old to tell, so refused")
+	step(7, true, "old, but inside the window and never seen")
+	step(5+replaySize-1, true, "inside the window and never seen")
+	step(5+replaySize-1, false, "seen now")
+	step(1<<40, true, "a very large jump")
+	step(1<<40-replaySize+1, true, "oldest number still inside the window after the jump")
+	step(1<<40-replaySize, false, "one older than that")
+}
+
+// A media datagram recorded off the wire and sent again must be refused. A
+// replay from far back in the stream used to convince the receiver that the
+// stream had leapt ahead, after which it discarded the real packets.
+func TestMediaReplayIsRefused(t *testing.T) {
+	d, c := peers(t)
+	dg := sealed(d.seal, dgMedia, c.session, []byte("payload-0001"))
+	first := append([]byte(nil), dg...)
+	if _, _, err := c.seal.open(dgMedia, c.session, dg); err != nil {
+		t.Fatalf("a fresh datagram was refused: %v", err)
+	}
+	if _, _, err := c.seal.open(dgMedia, c.session, first); err == nil {
+		t.Error("the same datagram was accepted twice")
+	}
+}

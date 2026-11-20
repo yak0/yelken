@@ -54,10 +54,42 @@ type Ingest struct {
 	mu       sync.Mutex
 	sessions map[string]*Publisher // by resource id
 	byName   map[string]*Publisher // by channel + "/" + publisher name
+	joining  map[string]int        // per channel: requests admitted but not yet registered
 }
 
+// unboundPrefix marks a publisher name that came from the client rather
+// than from its token, on a node where tokens are in use.
+const unboundPrefix = "anon-"
+
 func New(o Options) *Ingest {
-	return &Ingest{o: o, sessions: map[string]*Publisher{}, byName: map[string]*Publisher{}}
+	return &Ingest{o: o, sessions: map[string]*Publisher{}, byName: map[string]*Publisher{}, joining: map[string]int{}}
+}
+
+// reserve admits one more publisher to a channel if the cap allows, counting
+// both registered sessions and requests still being set up. A publisher
+// reconnecting under its own name does not count against itself.
+func (in *Ingest) reserve(channel, name string) bool {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	n := in.joining[channel]
+	for _, p := range in.sessions {
+		if p.ch.Name == channel && p.name != name {
+			n++
+		}
+	}
+	if in.o.MaxPublishers > 0 && n >= in.o.MaxPublishers {
+		return false
+	}
+	in.joining[channel]++
+	return true
+}
+
+func (in *Ingest) unreserve(channel string) {
+	in.mu.Lock()
+	if in.joining[channel]--; in.joining[channel] <= 0 {
+		delete(in.joining, channel)
+	}
+	in.mu.Unlock()
 }
 
 // Count returns the number of connected publishers.
@@ -67,18 +99,25 @@ func (in *Ingest) Count() int {
 	return len(in.sessions)
 }
 
-// publishersOn counts a channel's publishers, not counting one that the
-// named publisher would replace by reconnecting.
-func (in *Ingest) publishersOn(channel, except string) int {
+// Channels lists the channels that have a publisher session on this node,
+// including sessions that have not delivered any media yet and requests
+// still being set up.
+func (in *Ingest) Channels() []string {
 	in.mu.Lock()
 	defer in.mu.Unlock()
-	n := 0
+	seen := map[string]bool{}
+	var out []string
+	for name := range in.joining {
+		seen[name] = true
+		out = append(out, name)
+	}
 	for _, p := range in.sessions {
-		if p.ch.Name == channel && p.name != except {
-			n++
+		if !seen[p.ch.Name] {
+			seen[p.ch.Name] = true
+			out = append(out, p.ch.Name)
 		}
 	}
-	return n
+	return out
 }
 
 // Kick disconnects a channel's publishers: the named one, or all of them if
@@ -118,7 +157,8 @@ type Publisher struct {
 	name    string
 	ch      *hub.Channel
 	pc      *webrtc.PeerConnection
-	rids    map[string]int
+	rids    map[string]int // guarded by mu: layers arrive on separate goroutines
+	anon    bool           // the node made the name up
 	stop    chan struct{}
 	started atomic.Bool
 
@@ -153,11 +193,7 @@ func (in *Ingest) HandlePost(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.o.Claim != nil {
 		if base := in.o.Claim(r.Context(), channel); base != "" {
-			target := base + r.URL.Path
-			if r.URL.RawQuery != "" {
-				target += "?" + r.URL.RawQuery
-			}
-			w.Header().Set("Location", target)
+			w.Header().Set("Location", httpx.RedirectURL(base, r))
 			w.WriteHeader(http.StatusTemporaryRedirect)
 			return
 		}
@@ -168,31 +204,52 @@ func (in *Ingest) HandlePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A name in the token is the publisher's identity and cannot be
-	// overridden; otherwise the client may choose one.
-	name := claims.Name
+	// overridden. Without one the client may choose, but when tokens are in
+	// use its choice is marked: otherwise a token that names nobody could
+	// call itself "alice", take over her session and appear to viewers as
+	// her.
+	name, anon := claims.Name, false
 	if name == "" {
-		name = r.URL.Query().Get("publisher")
-	}
-	if name == "" {
-		name = "pub-" + randomID(4)
+		if name = r.URL.Query().Get("publisher"); name == "" {
+			name, anon = "pub-"+randomID(4), true
+		}
+		if len(in.o.Guard.Secret) > 0 {
+			name = unboundPrefix + name
+		}
+	} else if strings.HasPrefix(name, unboundPrefix) {
+		http.Error(w, "publisher names beginning with "+unboundPrefix+" are reserved", http.StatusForbidden)
+		return
 	}
 	if !httpx.ValidName(name) {
 		http.Error(w, "invalid publisher name", http.StatusBadRequest)
 		return
 	}
-	if max := in.o.MaxPublishers; max > 0 && in.publishersOn(channel, name) >= max {
+	// The place is held from here until the session is registered. Checking
+	// first and registering later would let any number of simultaneous
+	// requests all pass the check.
+	if !in.reserve(channel, name) {
 		http.Error(w, "channel has the most publishers it allows", http.StatusConflict)
 		return
 	}
+	defer in.unreserve(channel)
 
 	pc, err := in.o.Engine.Ingest.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	// Browsers list simulcast layers lowest quality first. An encoder that
+	// lists them the other way round says so with ?layers=high-first, since
+	// nothing in the offer tells the two apart.
+	rids := simulcastOrder(string(offer))
+	if r.URL.Query().Get("layers") == "high-first" {
+		for rid, idx := range rids {
+			rids[rid] = len(rids) - 1 - idx
+		}
+	}
 	p := &Publisher{
 		in: in, id: randomID(12), name: name, ch: in.o.Hub.Get(channel), pc: pc,
-		rids: simulcastOrder(string(offer)), stop: make(chan struct{}),
+		rids: rids, stop: make(chan struct{}), anon: anon,
 		tracks: map[hub.Kind]*pubTrack{},
 	}
 	pc.OnTrack(func(remote *webrtc.TrackRemote, _ *webrtc.RTPReceiver) { p.onTrack(remote) })
@@ -267,6 +324,12 @@ func negotiate(pc *webrtc.PeerConnection, offer string) (string, error) {
 
 func (p *Publisher) onTrack(remote *webrtc.TrackRemote) {
 	kind := hub.Kind(remote.Kind().String())
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
 	layer := 0
 	if rid := remote.RID(); rid != "" {
 		idx, ok := p.rids[rid]
@@ -277,13 +340,8 @@ func (p *Publisher) onTrack(remote *webrtc.TrackRemote) {
 		layer = idx
 	}
 	if layer >= media.MaxLayers {
-		go discard(remote)
-		return
-	}
-
-	p.mu.Lock()
-	if p.closed {
 		p.mu.Unlock()
+		go discard(remote)
 		return
 	}
 	pt := p.tracks[kind]
@@ -293,6 +351,7 @@ func (p *Publisher) onTrack(remote *webrtc.TrackRemote) {
 		pt = &pubTrack{t: hub.NewTrack(hub.TrackInfo{
 			ID: p.name + "/" + string(kind), Publisher: p.name, Kind: kind,
 			Mime: c.MimeType, ClockRate: c.ClockRate, Channels: c.Channels, Fmtp: c.SDPFmtpLine,
+			Anon: p.anon,
 		}, true, p, p.in.o.Hub.Pool)}
 		p.tracks[kind] = pt
 	}
@@ -300,6 +359,15 @@ func (p *Publisher) onTrack(remote *webrtc.TrackRemote) {
 	p.mu.Unlock()
 	if created {
 		p.ch.AddTrack(pt.t)
+		// Close may have run between the unlock and the AddTrack, in which
+		// case it removed nothing and this track would stay for ever.
+		p.mu.Lock()
+		closed := p.closed
+		p.mu.Unlock()
+		if closed {
+			p.ch.RemoveTrack(pt.t)
+			return
+		}
 	}
 	go p.read(remote, pt.t, uint8(layer))
 }
@@ -400,8 +468,18 @@ func (p *Publisher) Close() {
 	if p.in.byName[key] == p {
 		delete(p.in.byName, key)
 	}
+	others := p.in.joining[p.ch.Name]
+	for _, q := range p.in.sessions {
+		if q.ch.Name == p.ch.Name {
+			others++
+		}
+	}
 	p.in.mu.Unlock()
-	if p.in.o.Release != nil && !p.ch.HasLocal() {
+	// The claim is given up only when nobody else is publishing to the
+	// channel here or in the middle of joining. Releasing it while another
+	// publisher is arriving would leave the channel briefly ownerless, and
+	// a publisher routed in that moment could take it to another origin.
+	if p.in.o.Release != nil && others == 0 {
 		p.in.o.Release(p.ch.Name)
 	}
 	slog.Info("publisher left", "channel", p.ch.Name, "publisher", p.name)

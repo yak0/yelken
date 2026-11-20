@@ -81,6 +81,42 @@ type sealer struct {
 	out    byte // direction byte for datagrams this side sends
 	in     byte
 	number atomic.Uint64
+	seen   replayWindow // of the peer's datagram numbers; touched only by the datagram reader
+}
+
+// replayWindow remembers which of the last 1024 datagram numbers have
+// arrived, so that a datagram recorded off the wire and sent again is
+// refused. Without it a replayed media packet from long ago could convince
+// the receiver that the stream had jumped ahead, and a replayed NACK could be
+// used to make a node send bursts of media at will.
+type replayWindow struct {
+	max  uint64
+	bits [replaySize / 64]uint64
+}
+
+const replaySize = 1024
+
+// accept reports whether a number is new, and records it.
+func (w *replayWindow) accept(n uint64) bool {
+	switch {
+	case n == 0:
+		return false
+	case n > w.max:
+		span := min(n-w.max, replaySize)
+		for i := uint64(0); i < span; i++ {
+			k := (n - i) % replaySize
+			w.bits[k/64] &^= 1 << (k % 64)
+		}
+		w.max = n
+	case w.max-n >= replaySize:
+		return false
+	}
+	k := n % replaySize
+	if w.bits[k/64]&(1<<(k%64)) != 0 {
+		return false
+	}
+	w.bits[k/64] |= 1 << (k % 64)
+	return true
 }
 
 const (
@@ -135,7 +171,10 @@ func (s *sealer) seal(b []byte) []byte {
 	return s.aead.Seal(b[:sealedPrefix], n[:], b[sealedPrefix:], b[:dgPrefix])
 }
 
-var errSeal = errors.New("relay: datagram failed authentication")
+var (
+	errSeal   = errors.New("relay: datagram failed authentication")
+	errReplay = errors.New("relay: datagram already seen")
+)
 
 // open decrypts in place the part of a datagram that follows the type and
 // session, and returns the plaintext and the sender's datagram number.
@@ -150,6 +189,9 @@ func (s *sealer) open(typ byte, session uint64, body []byte) ([]byte, uint64, er
 	plain, err := s.aead.Open(body[8:8], n[:], body[8:], aad[:])
 	if err != nil {
 		return nil, 0, errSeal
+	}
+	if !s.seen.accept(number) {
+		return nil, 0, errReplay
 	}
 	return plain, number, nil
 }

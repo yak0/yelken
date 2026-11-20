@@ -29,6 +29,9 @@ type TrackInfo struct {
 	ClockRate uint32 `json:"clock"`
 	Channels  uint16 `json:"channels,omitempty"`
 	Fmtp      string `json:"fmtp,omitempty"`
+	// Anon marks a publisher whose name the node made up. It will not come
+	// back under that name, so its slot is not kept for it.
+	Anon bool `json:"anon,omitempty"`
 }
 
 // Sink receives packets from a track. WritePacket is always called from the

@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"math"
 	"net"
@@ -22,8 +23,11 @@ const (
 	// maxUnprovenBytes is all a connection may send before it has proved
 	// it holds the cluster secret.
 	maxUnprovenBytes = 4 << 10
-	// maxDownstreams caps relay connections, proven or not.
+	// maxDownstreams caps proven relay connections; maxUnproven caps those
+	// still in the handshake, which get proveWithin to finish it.
 	maxDownstreams = 2048
+	maxUnproven    = 512
+	proveWithin    = 3 * time.Second
 )
 
 // Server is the upstream half: it serves this node's channels to other
@@ -51,11 +55,25 @@ func NewServer(h *hub.Hub, mux *Mux, ln net.Listener, secret string) (*Server, e
 func (s *Server) Serve() {
 	for {
 		conn, err := s.ln.Accept()
-		if err != nil {
+		if errors.Is(err, net.ErrClosed) {
 			return
 		}
+		if err != nil {
+			// Out of file descriptors, say. It may pass; a node that
+			// stopped accepting for good would still look healthy.
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
 		s.mu.Lock()
-		if len(s.conns) >= maxDownstreams {
+		unproven := 0
+		for _, id := range s.conns {
+			if id == "" {
+				unproven++
+			}
+		}
+		// Unproven connections have their own, smaller allowance, so that
+		// someone opening sockets cannot use up the room real nodes need.
+		if unproven >= maxUnproven || len(s.conns) >= maxDownstreams+maxUnproven {
 			s.mu.Unlock()
 			conn.Close()
 			continue
@@ -149,11 +167,10 @@ func (s *Server) handle(conn net.Conn) {
 	if !ok {
 		return
 	}
-	conn.SetDeadline(time.Now().Add(peerTimeout))
+	conn.SetDeadline(time.Now().Add(proveWithin))
 	if tc.Handshake() != nil {
 		return
 	}
-	conn.SetDeadline(time.Time{})
 	// Until the peer has proved itself it may send only a little.
 	gate := &io.LimitedReader{R: conn, N: maxUnprovenBytes}
 	dec := json.NewDecoder(gate)
@@ -163,7 +180,6 @@ func (s *Server) handle(conn net.Conn) {
 		enc: json.NewEncoder(conn), dirty: make(chan struct{}, 1),
 	}
 
-	conn.SetReadDeadline(time.Now().Add(peerTimeout))
 	var hello, sub message
 	if dec.Decode(&hello) != nil || hello.T != msgHello {
 		return
@@ -180,6 +196,8 @@ func (s *Server) handle(conn net.Conn) {
 		return
 	}
 	gate.N = math.MaxInt64
+	conn.SetDeadline(time.Time{})
+	conn.SetReadDeadline(time.Now().Add(peerTimeout))
 	peer := hello.Node
 	if peer == "" {
 		peer = conn.RemoteAddr().String()
@@ -285,7 +303,10 @@ func (d *downstream) state() message {
 
 func (d *downstream) TrackAdded(t *hub.Track, _ int) {
 	d.mu.Lock()
-	d.next++
+	// Wire ids are 16 bits and a long-lived link can outlast them, so skip
+	// 0 and any still in use when the counter comes round.
+	for d.next++; d.next == 0 || d.wires[d.next] != nil; d.next++ {
+	}
 	d.wires[d.next] = t
 	d.ids[t] = d.next
 	d.mu.Unlock()
@@ -371,10 +392,16 @@ func (d *downstream) handleDatagram(typ byte, body []byte, from netip.AddrPort) 
 		if t == nil {
 			return
 		}
+		// Repairs go where the hello said media goes, not to wherever this
+		// request appears to come from.
+		to := d.addr.Load()
+		if to == nil {
+			return
+		}
 		for i := 0; i < count; i++ {
 			seq := binary.BigEndian.Uint16(body[8+2*i:])
 			if p := t.Lookup(layer, seq, ssrc); p != nil {
-				d.sendMedia(wire, p, from)
+				d.sendMedia(wire, p, *to)
 			}
 		}
 	}

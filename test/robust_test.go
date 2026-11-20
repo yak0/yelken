@@ -321,3 +321,95 @@ func TestSimultaneousRelayLoss(t *testing.T) {
 	t.Logf("both edges receiving again %v after both links were cut; origin now feeds %d, edges feed %d and %d",
 		time.Since(cut).Round(100*time.Millisecond), origin.Stats().Downstreams, e1.Stats().Downstreams, e2.Stats().Downstreams)
 }
+
+// Two origins end up with publishers of the same channel, which can happen
+// when the registry is unreachable. Edges follow only the registered owner,
+// so the other origin's publisher is invisible. When the registry is back,
+// that origin must notice it does not own the channel and send its publisher
+// away, so that it rejoins at the owner and viewers see everyone.
+func TestTwoOriginsOneChannel(t *testing.T) {
+	c := newCluster(t)
+	o1 := c.start("origin-1", true, false)
+	o2 := c.start("origin-2", true, false)
+	c.start("edge-1", false, true)
+
+	if _, err := synth.StartPublisher(clientAPI(), o1.URL()+"/whip/split?publisher=alice", []int{0}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 3*time.Second, "origin-1 to own the channel", func() bool {
+		owner, _, _ := c.reg.ChannelOwner(context.Background(), "split")
+		return owner == "origin-1"
+	})
+	v := c.watch("split", 2)
+	eventually(t, 5*time.Second, "alice", func() bool { n, _, _ := v.video("alice").snapshot(0); return n > 10 })
+
+	// With the registry down, origin-2 cannot learn that the channel is
+	// taken and accepts a publisher of its own.
+	c.reg.SetDown(true)
+	stray, err := synth.StartPublisher(clientAPI(), o2.URL()+"/whip/split?publisher=bob", []int{0})
+	if err != nil {
+		t.Fatalf("origin-2 refused a publisher while the registry was down: %v", err)
+	}
+	t.Cleanup(stray.Close)
+	eventually(t, 5*time.Second, "origin-2 to be receiving the stray publisher's media", func() bool {
+		for _, ch := range o2.Stats().Channels {
+			if ch.Name == "split" && len(ch.Tracks) == 2 {
+				return true
+			}
+		}
+		return false
+	})
+	c.reg.SetDown(false)
+
+	eventually(t, 5*time.Second, "origin-2 to send the stray publisher away", func() bool { return o2.Publishers() == 0 })
+	select {
+	case <-stray.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stray publisher was not disconnected")
+	}
+	// The publisher's client reconnects through the router, which now sends
+	// it to the owner.
+	c.publish("split", "bob", 1)
+	eventually(t, 8*time.Second, "bob to reach the viewer", func() bool { n, _, _ := v.video("bob").snapshot(0); return n > 10 })
+	if o1.Publishers() != 2 {
+		t.Errorf("origin-1 has %d publishers, want both", o1.Publishers())
+	}
+}
+
+// A drain started through the admin endpoint must not be cut short by the
+// drain that follows from a termination signal: the second waits for the
+// first, and the node ends up cleanly shut down and out of the registry.
+func TestDrainTwice(t *testing.T) {
+	c := newCluster(t)
+	c.start("origin-1", true, false)
+	edge := c.start("edge-1", false, true)
+	c.publish("live", "alice", 1)
+	v := c.watch("live", 1)
+	eventually(t, 5*time.Second, "video", func() bool { n, _, _ := v.video("alice").snapshot(0); return n > 5 })
+	delete(c.nodes, "edge-1")
+
+	first := make(chan struct{})
+	go func() { edge.Drain(2 * time.Second); close(first) }()
+	eventually(t, time.Second, "the viewer to be told to reconnect", v.reconnect.Load)
+	second := make(chan time.Duration, 1)
+	begun := time.Now()
+	go func() { edge.Drain(2 * time.Second); second <- time.Since(begun) }()
+
+	select {
+	case took := <-second:
+		if took < 500*time.Millisecond {
+			t.Errorf("the second drain returned after %v while the viewer was still connected; it must wait for the first", took)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("the second drain never returned")
+	}
+	<-first
+	select {
+	case <-edge.Done():
+	default:
+		t.Error("the node is not shut down after draining")
+	}
+	if _, ok, _ := c.reg.Node(context.Background(), "edge-1"); ok {
+		t.Error("the drained node is still in the registry")
+	}
+}

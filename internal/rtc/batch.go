@@ -83,7 +83,13 @@ func (b *batcher) flushLocked() {
 	for len(msgs) > 0 {
 		sent, err := b.conn.WriteBatch(msgs, 0)
 		if err != nil || sent == 0 {
-			return // the rest is lost, as any UDP packet may be
+			// The kernel stops at the first datagram it cannot send and
+			// reports the error on the next call. That datagram is one
+			// viewer's problem (a firewall rule, an unreachable network);
+			// skip it and carry on, or every other viewer in the batch
+			// would lose their packets to it.
+			msgs = msgs[1:]
+			continue
 		}
 		msgs = msgs[sent:]
 	}

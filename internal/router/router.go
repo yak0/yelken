@@ -5,6 +5,7 @@ package router
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"io/fs"
 	"net/http"
@@ -19,13 +20,16 @@ import (
 type Router struct {
 	// Static, if set, is served at the root: the demo pages.
 	Static fs.FS
+	// AdminToken, if set, is required to list the cluster's nodes.
+	AdminToken string
 
 	reg      registry.Registry
 	CacheFor time.Duration // how long a registry snapshot is reused
 
-	mu       sync.Mutex
-	nodes    []registry.NodeInfo
-	cachedAt time.Time
+	mu         sync.Mutex
+	nodes      []registry.NodeInfo
+	cachedAt   time.Time
+	refreshing bool
 	// pending counts sessions sent to each node since the last registry
 	// refresh. Without it a burst of joins would all land on whichever node
 	// looked emptiest in the last heartbeat.
@@ -41,6 +45,12 @@ func (rt *Router) Handler() http.Handler {
 	mux.HandleFunc("/whep/{channel}", rt.handleWHEP)
 	mux.HandleFunc("/whip/{channel}", rt.handleWHIP)
 	mux.HandleFunc("GET /nodes", func(w http.ResponseWriter, r *http.Request) {
+		// The node list names every live channel and every node's relay
+		// address.
+		if t := rt.AdminToken; t != "" && subtle.ConstantTimeCompare([]byte(auth.FromRequest(r)), []byte(t)) != 1 {
+			http.Error(w, "admin token required", http.StatusUnauthorized)
+			return
+		}
 		nodes, _ := rt.snapshot(r.Context())
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(nodes)
@@ -57,14 +67,34 @@ func (rt *Router) Handler() http.Handler {
 // being served: routing on slightly old data beats refusing viewers.
 func (rt *Router) snapshot(ctx context.Context) ([]registry.NodeInfo, map[string]int) {
 	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	if time.Since(rt.cachedAt) > rt.CacheFor {
-		if nodes, err := rt.reg.Nodes(ctx); err == nil {
-			rt.nodes = nodes
-			rt.pending = map[string]int{}
-		}
-		rt.cachedAt = time.Now()
+	stale := time.Since(rt.cachedAt) > rt.CacheFor && !rt.refreshing
+	if stale {
+		rt.refreshing = true
 	}
+	rt.mu.Unlock()
+
+	if stale {
+		// The registry is asked outside the lock and not for long, so a
+		// registry that has stopped answering holds up one request per
+		// interval rather than all of them.
+		rctx, cancel := context.WithTimeout(ctx, time.Second)
+		nodes, err := rt.reg.Nodes(rctx)
+		cancel()
+		rt.mu.Lock()
+		if err == nil {
+			rt.nodes = nodes
+		}
+		// Counts of sessions sent since the last refresh start again
+		// either way. During an outage that makes them undercount, which
+		// beats their growing until every edge looks full.
+		rt.pending = map[string]int{}
+		rt.cachedAt = time.Now()
+		rt.refreshing = false
+		rt.mu.Unlock()
+	}
+
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
 	pending := make(map[string]int, len(rt.pending))
 	for k, v := range rt.pending {
 		pending[k] = v
@@ -88,9 +118,11 @@ func (rt *Router) handleWHEP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no edge available", http.StatusServiceUnavailable)
 		return
 	}
-	rt.mu.Lock()
-	rt.pending[n.ID]++
-	rt.mu.Unlock()
+	if r.Method == http.MethodPost {
+		rt.mu.Lock()
+		rt.pending[n.ID]++
+		rt.mu.Unlock()
+	}
 	redirect(w, r, n)
 }
 
@@ -104,14 +136,26 @@ func (rt *Router) handleWHIP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nodes, pending := rt.snapshot(r.Context())
-	owner, _, _ := rt.reg.ChannelOwner(r.Context(), channel)
+	octx, cancel := context.WithTimeout(r.Context(), time.Second)
+	owner, _, err := rt.reg.ChannelOwner(octx, channel)
+	cancel()
+	if err != nil || owner == "" {
+		// The registry cannot say who owns the channel. A node that
+		// advertises itself as its origin can: sending a publisher anywhere
+		// else would split the channel across two origins.
+		for _, n := range nodes {
+			if hops, ok := n.Hops[channel]; ok && hops == 0 && n.Origin {
+				owner = n.ID
+			}
+		}
+	}
 	n, ok := PickOrigin(nodes, pending, owner, r.URL.Query().Get("region"))
 	if !ok {
 		w.Header().Set("Retry-After", "2")
 		http.Error(w, "no origin available", http.StatusServiceUnavailable)
 		return
 	}
-	if n.ID != owner {
+	if n.ID != owner && r.Method == http.MethodPost {
 		rt.mu.Lock()
 		rt.pending[n.ID]++
 		rt.mu.Unlock()
@@ -121,17 +165,7 @@ func (rt *Router) handleWHIP(w http.ResponseWriter, r *http.Request) {
 
 // redirect uses 307 so the client repeats the same method and body.
 func redirect(w http.ResponseWriter, r *http.Request, n registry.NodeInfo) {
-	// Browsers drop the Authorization header when a redirect crosses
-	// origins, as this one does. The token rides along in the URL instead.
-	q := r.URL.Query()
-	if token := auth.FromRequest(r); token != "" && q.Get("token") == "" {
-		q.Set("token", token)
-	}
-	target := n.HTTPURL + r.URL.Path
-	if len(q) > 0 {
-		target += "?" + q.Encode()
-	}
-	w.Header().Set("Location", target)
+	w.Header().Set("Location", httpx.RedirectURL(n.HTTPURL, r))
 	w.WriteHeader(http.StatusTemporaryRedirect)
 }
 
@@ -142,10 +176,14 @@ func PickEdge(nodes []registry.NodeInfo, pending map[string]int, channel, region
 	var best registry.NodeInfo
 	bestScore, bestLoad, found := -1, 0.0, false
 	for _, n := range nodes {
-		viewers := n.Viewers + pending[n.ID]
-		if !n.Edge || n.Draining || n.Overloaded || (n.MaxViewers > 0 && viewers >= n.MaxViewers) {
+		// Whether an edge is full is judged on what it reported. Sessions
+		// sent since then only weigh in the comparison below: they are
+		// counted from requests anyone can make, and must not be able to
+		// make every edge look full.
+		if !n.Edge || n.Draining || n.Overloaded || (n.MaxViewers > 0 && n.Viewers >= n.MaxViewers) {
 			continue
 		}
+		viewers := n.Viewers + pending[n.ID]
 		score := 0
 		if region != "" && n.Region == region {
 			score += 2

@@ -35,14 +35,16 @@ type inbound struct {
 
 var inboundPool = sync.Pool{New: func() any { b := make([]byte, 1500); return &b }}
 
-func listenMulti(ip string, port, count int, batched bool) (*multiConn, error) {
+// listenMulti opens count sockets of one address family ("udp4" or "udp6")
+// on one port.
+func listenMulti(network, ip string, port, count int, batched bool) (*multiConn, error) {
 	if count < 1 || !canSharePort {
 		count = 1
 	}
 	m := &multiConn{in: make(chan inbound, 1024), closed: make(chan struct{})}
 	lc := net.ListenConfig{Control: sharePort}
 	for i := 0; i < count; i++ {
-		pc, err := lc.ListenPacket(context.Background(), "udp4", net.JoinHostPort(ip, fmt.Sprint(port)))
+		pc, err := lc.ListenPacket(context.Background(), network, net.JoinHostPort(ip, fmt.Sprint(port)))
 		if err != nil {
 			m.Close()
 			return nil, err

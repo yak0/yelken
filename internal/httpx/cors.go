@@ -3,6 +3,7 @@ package httpx
 
 import (
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -55,4 +56,20 @@ func Server(h http.Handler) *http.Server {
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    16 << 10,
 	}
+}
+
+// RedirectURL builds the address a request is redirected to on another node:
+// the same path and query under that node's base URL. A bearer token is
+// moved into the query, because browsers drop the Authorization header when
+// a redirect crosses origins.
+func RedirectURL(base string, r *http.Request) string {
+	q := r.URL.Query()
+	if h := r.Header.Get("Authorization"); len(h) > 7 && strings.EqualFold(h[:7], "bearer ") && q.Get("token") == "" {
+		q.Set("token", strings.TrimSpace(h[7:]))
+	}
+	target := base + r.URL.Path
+	if len(q) > 0 {
+		target += "?" + q.Encode()
+	}
+	return target
 }

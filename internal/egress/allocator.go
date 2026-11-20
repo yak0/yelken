@@ -36,6 +36,12 @@ func (d demand) next(limit int) int {
 	if cur < 0 && d.max < 0 {
 		return -1
 	}
+	if cur < 0 {
+		// Paused for lack of bandwidth. It comes back on whatever it would
+		// be given unpaused, which is the lowest active layer even when
+		// that is above the viewer's own cap.
+		return d.effective(0)
+	}
 	for l := cur + 1; l <= min(d.max, media.MaxLayers-1); l++ {
 		if d.rates[l] > 0 {
 			return l

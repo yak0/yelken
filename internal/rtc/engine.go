@@ -29,6 +29,8 @@ type Config struct {
 	Estimator  string   // "pion" (default) or "light"; see lightEstimator
 	Sockets    int      // sockets sharing the media port; 0 means one per CPU
 	TCPAddr    string   // listen address for media over TCP, e.g. ":443"; empty disables it
+	// IPv6 also serves media over IPv6, on the same port number.
+	IPv6 bool
 	// BatchSends hands packets to the kernel many at a time. It only helps
 	// on Linux, where it is on unless NoBatchSends is set.
 	NoBatchSends bool
@@ -38,9 +40,16 @@ type Config struct {
 func (e *Engine) Flush(worker int) { e.conn.Flush(worker) }
 
 // Route sends everything for a viewer's address through its worker's socket.
-func (e *Engine) Route(to netip.AddrPort, worker int) { e.conn.Route(to, worker) }
+func (e *Engine) Route(to netip.AddrPort, worker int) { e.family(to).Route(to, worker) }
 
-func (e *Engine) Unroute(to netip.AddrPort) { e.conn.Unroute(to) }
+func (e *Engine) Unroute(to netip.AddrPort) { e.family(to).Unroute(to) }
+
+func (e *Engine) family(to netip.AddrPort) *multiConn {
+	if e.conn6 != nil && !to.Addr().Is4() {
+		return e.conn6
+	}
+	return e.conn
+}
 
 type Engine struct {
 	Ingest *webrtc.API
@@ -51,8 +60,9 @@ type Engine struct {
 	// TCPPort is the port accepting media over TCP, or 0 if that is off.
 	TCPPort int
 
-	conn *multiConn
-	tcp  net.Listener
+	conn  *multiConn
+	conn6 *multiConn // nil unless IPv6 is on
+	tcp   net.Listener
 
 	// Pion creates a viewer's estimator inside NewPeerConnection and hands
 	// it to a callback with nothing to say which connection it belongs to.
@@ -80,6 +90,8 @@ var videoCodecs = map[string]webrtc.RTPCodecParameters{
 	"av1": {RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeAV1, ClockRate: 90000}, PayloadType: 45},
 }
 
+const dependencyDescriptorURI = "https://aomediacodec.github.io/av1-rtp-spec/#dependency-descriptor-rtp-header-extension"
+
 var opus = webrtc.RTPCodecParameters{
 	RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2,
 		SDPFmtpLine: "minptime=10;useinbandfec=1"},
@@ -95,15 +107,39 @@ func New(cfg Config) (*Engine, error) {
 	if sockets == 0 {
 		sockets = runtime.GOMAXPROCS(0)
 	}
-	conn, err := listenMulti(cfg.BindIP, cfg.UDPPort, sockets, runtime.GOOS == "linux" && !cfg.NoBatchSends)
+	conn, err := listenMulti("udp4", cfg.BindIP, cfg.UDPPort, sockets, runtime.GOOS == "linux" && !cfg.NoBatchSends)
 	if err != nil {
 		return nil, err
+	}
+	port := conn.LocalAddr().(*net.UDPAddr).Port
+	// IPv6 gets its own sockets on the same port number. They are not
+	// batched yet: IPv6 viewers cost a system call per packet.
+	var conn6 *multiConn
+	if cfg.IPv6 {
+		bind6 := "::"
+		if ip := net.ParseIP(cfg.BindIP); ip != nil && ip.IsLoopback() {
+			bind6 = "::1"
+		}
+		if conn6, err = listenMulti("udp6", bind6, port, sockets, false); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("rtc: IPv6: %w", err)
+		}
 	}
 
 	var se webrtc.SettingEngine
 	se.SetLite(true) // the node has a public address, so it never needs to probe
-	se.SetICEUDPMux(webrtc.NewICEUDPMux(nil, conn))
+	if conn6 == nil {
+		se.SetICEUDPMux(webrtc.NewICEUDPMux(nil, conn))
+	} else {
+		se.SetICEUDPMux(ice.NewMultiUDPMuxDefault(
+			ice.NewUDPMuxDefault(ice.UDPMuxParams{UDPConn: conn}),
+			ice.NewUDPMuxDefault(ice.UDPMuxParams{UDPConn: conn6}),
+		))
+	}
 	networks := []webrtc.NetworkType{webrtc.NetworkTypeUDP4}
+	if conn6 != nil {
+		networks = append(networks, webrtc.NetworkTypeUDP6)
+	}
 	var tcp net.Listener
 	if cfg.TCPAddr != "" {
 		// Some networks, corporate ones especially, block UDP outright.
@@ -114,7 +150,10 @@ func New(cfg Config) (*Engine, error) {
 			conn.Close()
 			return nil, err
 		}
-		se.SetICETCPMux(webrtc.NewICETCPMux(nil, tcp, 64))
+		// Pion keeps each accepted connection for half a minute waiting
+		// for it to say something, so the number open at once is capped;
+		// otherwise anyone could use up the node's file descriptors.
+		se.SetICETCPMux(webrtc.NewICETCPMux(nil, &limitListener{Listener: tcp, slots: make(chan struct{}, maxTCPConns)}, 64))
 		networks = append(networks, webrtc.NetworkTypeTCP4)
 	}
 	se.SetNetworkTypes(networks)
@@ -130,7 +169,7 @@ func New(cfg Config) (*Engine, error) {
 
 	e := &Engine{
 		Video: video.RTPCodecCapability, Audio: opus.RTPCodecCapability,
-		Port: conn.LocalAddr().(*net.UDPAddr).Port, conn: conn, tcp: tcp,
+		Port: port, conn: conn, conn6: conn6, tcp: tcp,
 	}
 	if tcp != nil {
 		e.TCPPort = tcp.Addr().(*net.TCPAddr).Port
@@ -151,6 +190,13 @@ func New(cfg Config) (*Engine, error) {
 		return nil, err
 	}
 	if err := webrtc.ConfigureSimulcastExtensionHeaders(in); err != nil {
+		return nil, err
+	}
+	// Chrome sends VP9 or AV1 as simulcast only to a receiver that accepts
+	// the dependency descriptor extension; to any other it quietly sends
+	// just the first, lowest layer. The node does not read the descriptor,
+	// it only has to offer it.
+	if err := in.RegisterHeaderExtension(webrtc.RTPHeaderExtensionCapability{URI: dependencyDescriptorURI}, webrtc.RTPCodecTypeVideo); err != nil {
 		return nil, err
 	}
 	if err := webrtc.ConfigureTWCCSender(in, inReg); err != nil {
@@ -217,5 +263,42 @@ func (e *Engine) Close() error {
 	if e.tcp != nil {
 		e.tcp.Close()
 	}
+	if e.conn6 != nil {
+		e.conn6.Close()
+	}
 	return e.conn.Close()
+}
+
+const maxTCPConns = 8192
+
+// limitListener refuses connections beyond a fixed number open at once.
+type limitListener struct {
+	net.Listener
+	slots chan struct{}
+}
+
+func (l *limitListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case l.slots <- struct{}{}:
+			return &limitConn{Conn: conn, slots: l.slots}, nil
+		default:
+			conn.Close()
+		}
+	}
+}
+
+type limitConn struct {
+	net.Conn
+	slots chan struct{}
+	once  sync.Once
+}
+
+func (c *limitConn) Close() error {
+	c.once.Do(func() { <-c.slots })
+	return c.Conn.Close()
 }

@@ -24,6 +24,11 @@ func NewRedis(url string) (*Redis, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The registry is consulted on the way to every decision and nothing
+	// waits long for it: a slow answer is treated as no answer and the node
+	// carries on with what it knows.
+	opt.DialTimeout, opt.ReadTimeout, opt.WriteTimeout = time.Second, 500*time.Millisecond, 500*time.Millisecond
+	opt.MaxRetries = 1
 	return NewRedisClient(redis.NewClient(opt)), nil
 }
 

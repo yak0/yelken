@@ -96,6 +96,13 @@ func (c *Channel) removeLocked(t *Track) {
 		idx = slot.idx
 		if slot.tracks--; slot.tracks <= 0 {
 			slot.released = time.Now()
+			if t.Info.Anon {
+				// A made-up name never returns. Holding its slot would
+				// push the same encoder, reconnecting under a new made-up
+				// name, into the next slot, where a viewer with one slot
+				// would never see it.
+				delete(c.slots, t.Info.Publisher)
+			}
 		}
 	}
 	for o := range c.observers {

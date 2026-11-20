@@ -2,11 +2,13 @@ package relay
 
 import (
 	"encoding/binary"
+	"errors"
 	"math/rand/v2"
 	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type datagramHandler interface {
@@ -54,8 +56,12 @@ func (m *Mux) readLoop() {
 	buf := make([]byte, 2048)
 	for {
 		n, from, err := m.conn.ReadFromUDPAddrPort(buf)
-		if err != nil {
+		if errors.Is(err, net.ErrClosed) {
 			return
+		}
+		if err != nil {
+			time.Sleep(10 * time.Millisecond) // transient; keep the relay alive
+			continue
 		}
 		if n < dgPrefix {
 			continue

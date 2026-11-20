@@ -184,10 +184,25 @@ func (v *Viewer) adapt(now int64) {
 	if !raised {
 		raised = stepUp(ds, next)
 	}
-	if raised {
+	switch {
+	case raised:
 		c.lastUp, c.probing = now, true
 		v.setLimits(next)
+	case !sameLimits(current, limits):
+		// Nothing to raise, but a layer or a publisher has gone and the
+		// limit still points at it. Bring the limit down now, so that when
+		// it comes back it is earned again rather than resumed.
+		v.setLimits(current)
 	}
+}
+
+func sameLimits(a, b []int) bool {
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // failTrial records trouble. If it follows a recent raise, that raise is

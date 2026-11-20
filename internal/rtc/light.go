@@ -61,6 +61,9 @@ type lightEstimator struct {
 	target      float64
 	lastUpdate  int64
 	lastOveruse int64
+
+	refBase, lastRef int64
+	haveRef          bool
 }
 
 type sentPacket struct {
@@ -110,9 +113,13 @@ const (
 )
 
 func newLightEstimator() *lightEstimator {
+	// Time is measured from a fixed start on the monotonic clock, so that
+	// the system clock being set back cannot make every viewer look
+	// congested.
+	start := time.Now()
 	return &lightEstimator{
 		threshold: thresholdStart, target: lightStart,
-		clock: func() int64 { return time.Now().UnixNano() },
+		clock: func() int64 { return int64(time.Since(start)) + 1 },
 	}
 }
 
@@ -127,7 +134,7 @@ func (e *lightEstimator) HasFeedback() bool { return e.feedback.Load() }
 func (e *lightEstimator) Congested() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.clock()-e.lastOveruse < int64(congestedFor) || e.loss > lossLimit
+	return (e.lastOveruse != 0 && e.clock()-e.lastOveruse < int64(congestedFor)) || e.loss > lossLimit
 }
 
 // BindLocalStream records every outgoing packet's transport-wide sequence
@@ -186,7 +193,14 @@ func (e *lightEstimator) onFeedback(fb *rtcp.TransportLayerCC, now int64) {
 	defer e.mu.Unlock()
 
 	seq := fb.BaseSequenceNumber
-	arrival := float64(fb.ReferenceTime) * 64 // ms
+	// The reference time is 24 bits of 64 ms units and wraps every twelve
+	// days of the viewer's clock, which a session can cross at any moment.
+	ref := int64(fb.ReferenceTime)
+	if e.haveRef && ref < e.lastRef-(1<<23) {
+		e.refBase += 1 << 24
+	}
+	e.lastRef, e.haveRef = ref, true
+	arrival := float64(e.refBase+ref) * 64 // ms
 	remaining := int(fb.PacketStatusCount)
 	delta := 0
 	received, lost := 0, 0
@@ -211,6 +225,11 @@ func (e *lightEstimator) onFeedback(fb *rtcp.TransportLayerCC, now int64) {
 				e.ackBytes += int(s.size)
 				e.onArrival(float64(s.at)/1e6, arrival, now)
 			}
+		case rtcp.TypeTCCPacketReceivedWithoutDelta:
+			if known {
+				received++ // arrived, but with no time to learn from
+				e.ackBytes += int(s.size)
+			}
 		default:
 			if known {
 				lost++
@@ -230,8 +249,14 @@ func (e *lightEstimator) onFeedback(fb *rtcp.TransportLayerCC, now int64) {
 		}
 	}
 
-	if received+lost > 0 {
-		e.loss = 0.8*e.loss + 0.2*float64(lost)/float64(received+lost)
+	if n := received + lost; n > 0 {
+		// A report on a couple of packets moves the average less than a
+		// full one, or an audio-only viewer would look lossy after losing
+		// two packets. Ten packets already count in full: weighting more
+		// gently than that made a low-bitrate stream take many seconds to
+		// notice loss, and as long again to stop believing in it.
+		w := 0.2 * math.Min(float64(n)/10, 1)
+		e.loss = (1-w)*e.loss + w*float64(lost)/float64(n)
 		if e.loss > lossLimit {
 			LightLossy.Add(1)
 		}
@@ -262,6 +287,17 @@ func (e *lightEstimator) onArrival(send, arrival float64, now int64) {
 	// back and then released them together: the pile-up says nothing about
 	// the path, and counted packet by packet it looks like delay jumping up
 	// and then draining, which is exactly what congestion looks like.
+	if arrival < e.group.arrival-1000 {
+		// Arrival times have gone back by more than a second. Whatever the
+		// cause, comparing across it is meaningless, and left alone every
+		// later packet would look as if it had caught up with the current
+		// burst and delay would never be measured again. Start over.
+		e.haveGroup, e.havePrev = false, false
+		e.nSamples, e.deltas, e.accumulated, e.smoothed = 0, 0, 0, 0
+		e.overFor, e.overCount, e.lastTrendAt = 0, 0, 0
+		e.group, e.haveGroup = burst{send, send, arrival, arrival}, true
+		return
+	}
 	gap := arrival - e.group.arrival
 	caughtUp := gap <= burstSpan && gap-(send-e.group.lastSend) < 0 && arrival-e.group.firstArrival < maxBurst
 	if send-e.group.firstSend <= burstSpan || caughtUp {
@@ -349,7 +385,7 @@ func (e *lightEstimator) updateTarget(now int64) {
 		e.target = math.Max(lightMin, math.Min(e.target, 0.85*e.acked))
 		return
 	}
-	if now-e.lastOveruse < int64(congestedFor) {
+	if e.lastOveruse != 0 && now-e.lastOveruse < int64(congestedFor) {
 		return
 	}
 	dt := float64(now-last) / float64(time.Second)
