@@ -136,6 +136,12 @@ func (e *lightEstimator) Target() int {
 
 func (e *lightEstimator) HasFeedback() bool { return e.feedback.Load() }
 
+func (e *lightEstimator) Loss() float64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.loss
+}
+
 func (e *lightEstimator) Congested() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()

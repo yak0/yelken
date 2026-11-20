@@ -267,10 +267,15 @@ func (v *Viewer) adapt(now int64) {
 				return
 			}
 			// What the path carried, by the estimator's account, but never
-			// more than a little under what is being sent: the path is
-			// congested at this rate, whatever the estimate says, and the
-			// reduction has to be real.
-			fit := allocate(min(c.estimate, sent/100*85)-audio, ds, nil)
+			// more than a little under what is actually arriving: the
+			// path is congested at this rate, whatever the estimate says,
+			// and the reduction has to be real. Counting what was lost
+			// matters when a link collapses. A viewer on a layer four
+			// times what the link now carries is losing three packets in
+			// four, and should go straight to the layer that fits rather
+			// than down one step, wait, and down another.
+			arriving := int(float64(sent) * (1 - c.est.Loss()))
+			fit := allocate(min(c.estimate, arriving/100*85)-audio, ds, nil)
 			changed := false
 			for i := range limits {
 				if fit[i] < limits[i] {

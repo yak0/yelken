@@ -22,6 +22,9 @@ type Estimator interface {
 	HasFeedback() bool
 	// Congested reports whether the path currently looks overloaded.
 	Congested() bool
+	// Loss is the share of recently sent packets the viewer did not get,
+	// from 0 to 1.
+	Loss() float64
 }
 
 // pionEstimator wraps Pion's implementation of Google Congestion Control.
@@ -41,6 +44,11 @@ func (e *pionEstimator) Congested() bool {
 	}
 	loss, _ := s["averageLoss"].(float64)
 	return loss > 0.1
+}
+
+func (e *pionEstimator) Loss() float64 {
+	loss, _ := e.bwe.GetStats()["averageLoss"].(float64)
+	return min(max(loss, 0), 1)
 }
 
 // The methods below make pionEstimator a cc.BandwidthEstimator so that Pion's

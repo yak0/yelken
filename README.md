@@ -123,6 +123,20 @@ numbers and timestamps, so the viewer sees one continuous stream across layer
 switches, publisher reconnects and origin failovers. New viewers start on the
 lowest layer and climb.
 
+**Time comes from the publisher.** A player keeps sound and picture in step
+by the sender reports it gets for each: this timestamp was this moment. The
+origin reads the publisher's reports for every stream, the relay hands them
+on to edges with its state messages, and the reports a viewer is sent are
+built from them. A slot's sound and picture then both describe the
+publisher's clock, and play in step as they were captured. A node that
+could only say when packets passed through it would have the picture play
+late by however much longer video takes than audio to encode and send. The
+same reports relate one simulcast layer's timestamps to another's, so a
+viewer moved between layers stays on one exact timeline; without them the
+node goes by when the new layer's keyframe happened to arrive. Where a
+publisher sends no reports, arrival time is what is used. `/stats` shows,
+per track, how many layers have them (`sender_reports`).
+
 **Codecs.** A cluster uses one video codec, set with `-video-codec`: VP8
 (the default), H.264, VP9 or AV1. All four have been published from Chrome as
 three-layer simulcast and watched through an edge with the layers switching.
@@ -149,13 +163,31 @@ up needs a keyframe.
 Every viewer has a bandwidth estimator, Pion's implementation of Google
 Congestion Control, fed by the transport-wide feedback browsers send. It is
 trusted for two things only: noticing congestion, and saying how much the
-path carried when it did. It is not trusted to say a higher layer would fit,
-because its estimate never rises far above the current send rate and
-simulcast layers are several times apart. So going down follows the estimate,
-and going up is a trial: raise one stream one layer, watch for four seconds,
-and wait twice as long before the next trial each time one fails (from one
-second up to thirty). With several publishers, layers rise evenly: the stream
-on the lowest layer is raised first. If the link cannot carry even the lowest
+path carried when it did. It is not trusted to say a higher layer would fit:
+simulcast layers are several times apart, nothing above the current send
+rate has been tested, and Pion's figure drifts upward without limit while a
+viewer is sent less than it, so the budget is also held to a little above
+what is actually being sent.
+
+Going down follows the estimate, but a layer is a large step and is not
+given up for one burst of loss or one late group of packets: congestion has
+to be reported for half a second running first. How far to come down is
+worked out from what is actually arriving, counting what is being lost, so
+that a viewer whose link has collapsed to a quarter goes straight to the
+layer that fits. When the limit does come
+down, the higher layer stops at once rather than playing on until the lower
+one's keyframe; the link is full, and another half second at three times the
+rate would only add to the queue and delay the sound with it.
+
+Going up is a trial: raise one stream one layer and watch for four seconds
+from the moment the higher layer starts to flow. If congestion follows, the
+viewer goes back to exactly where it was, the path is left two seconds to
+drain, and the wait before that level is tried again doubles, from two
+seconds up to two minutes. The wait belongs to the level that failed.
+Climbing back to a lower one does not reset it, or a link that carries the
+middle layer and not the top would go round the same loop for ever. With
+several publishers, layers rise evenly: the stream on the lowest layer is
+raised first. If the link cannot carry even the lowest
 layer of every video, videos are paused from the last slot backwards, never
 the first and never anyone's sound, and brought back by the same trials. A
 viewer that sends no feedback is left unlimited. `-no-bwe` turns the estimator
@@ -416,6 +448,13 @@ front of them. `Dockerfile` builds a small image with both binaries.
   each step and compared with a viewer joining at that moment
 - batched sends in both address families, and a viewer over IPv6 on Linux
   through `sendmmsg`
+- a link that fits the middle layer and not the top, with each estimator:
+  the viewer stays on the middle layer, tries the top at lengthening
+  intervals and never falls through to the lowest
+- a publisher dropping its top layer and bringing it back
+- the publisher's sender reports reaching a viewer through origin, relay and
+  edge; sound and picture of one instant described as one instant; a layer
+  switch keeping the timeline to the tick
 - thirty simultaneous joins costing the publisher no more than a few keyframe
   requests
 - both registry implementations against one suite (Redis via an in-process
@@ -489,6 +528,59 @@ nothing looked again; a Redis restarted without its data made every node
 forget every revocation at its next heartbeat; and IPv6 viewers' packets sat
 in their batch until a timer sent them, because the workers flushed only the
 IPv4 sockets. All three are fixed and the first two have tests.
+
+### What comparing with LiveKit found
+
+LiveKit's SFU has years of production behind it, and its source says why
+most of its odd-looking code is there. Three readers went through its
+forwarder, its stream allocator and its receive path side by side with the
+corresponding code here and listed about twenty differences. The ones that
+were defects here, and are fixed:
+
+- **A failed trial did not go back to where it started.** It worked out a
+  new allocation from an estimate measured in the middle of the trial, which
+  with the light estimator came out a layer lower than where the trial
+  began; and climbing back counted as a success and reset the backoff. On a
+  link that fits the middle layer and not the top, a viewer spent 39% of its
+  time on the lowest layer. It now spends none there and about 95% on the
+  middle one, with either estimator.
+- **Pion's estimate is not tied to the send rate**, though this document
+  said it was. Once the estimate is more than half as much again as what is
+  being received, nothing holds it back, and it grows eight per cent a
+  second to its ceiling. Used as a budget, that raises several layers at
+  once after a quiet spell.
+- **One feedback report with loss in it, or one overuse signal, cost a
+  layer.** LiveKit asks for four to six hundred milliseconds of evidence.
+- **A simulcast layer the publisher stopped sending took two seconds to
+  notice**, during which every viewer on it looked at a frozen picture.
+  Browsers drop their top layer whenever they are short of CPU or uplink. It
+  is now noticed after about six frame intervals (video is flowing on the
+  next layer down a second after the stop), and a layer that comes back is
+  not trusted for three seconds, so viewers do not follow an encoder that
+  switches it off and on.
+- **Retransmissions from the publisher were being thrown away.** They arrive
+  under their original sequence numbers, and SRTP's replay protection
+  refuses anything more than 64 packets behind the newest: under a tenth of
+  a second at a few megabits, less than a retransmission takes. LiveKit
+  turns the protection off on the receiving side for this reason, and so
+  does this now.
+- **The publisher's sender reports were never read**, so viewers' sound and
+  picture were aligned by arrival time, and a layer switch stamped the new
+  layer's first picture by when it arrived: 55 ms late for a keyframe that
+  took 55 ms longer to get here. See "Time comes from the publisher" above.
+  In Chrome, watching through an edge and switching between all three layers,
+  sound and picture played within 8 ms of each other with nothing frozen.
+- **An H.264 stream could be joined at an IDR slice with no parameter sets**,
+  which no decoder can use, and the late packet carrying them was then
+  dropped as older than the start.
+- **Padding the publisher's browser sends to probe its uplink broke the
+  numbering of scalable video**: a viewer above the lowest layer got a hole
+  for each padding packet, and one on the lowest could lose a whole late
+  picture.
+- **Keyframe requests lost their kind crossing the relay**, so the origin
+  could not space the ones that are only for moving up. (The test written
+  for this passes on the old code too: with four edges the difference did
+  not show.)
 
 `.github/workflows/ci.yml` runs all of it. It has not been run, as the
 repository has no remote yet.
@@ -579,7 +671,19 @@ These are known gaps, roughly in the order they matter:
 
 - **Smoother upgrades.** A trial of a layer that does not fit costs the
   viewer a second or so of delay or loss before it is undone. Probing with
-  padding before switching would avoid that.
+  padding before switching, as LiveKit does, would avoid that.
+- **Left from the comparison with LiveKit.** When a publisher leaves, its
+  last picture stays in a stock player's slot until someone else takes it;
+  LiveKit sends a few blank frames. VP8 picture numbers are not rewritten
+  across layer switches, which Chrome tolerates because every switch is at a
+  keyframe. Retransmissions to viewers go out as plain duplicates rather
+  than RTX, so a viewer's loss statistics understate what its link lost.
+  Lost audio from the publisher is not asked for again. An origin relays
+  every layer to every edge whether or not anyone there is watching it, and
+  over plain WHIP a publisher cannot be told to stop encoding a layer nobody
+  wants. A publisher whose encoder restarts and counts sequence numbers from
+  an earlier point on the same stream is not followed until it passes where
+  it was.
 - **More of SVC.** Only VP9 spatial layers are selected. Temporal layers are
   always forwarded whole, so frame rate is never traded for bitrate. AV1 SVC
   is not supported: it needs the dependency descriptor header extension

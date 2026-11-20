@@ -345,8 +345,14 @@ func TestPauseWhenNothingFits(t *testing.T) {
 	c := newCluster(t)
 	c.start("node-1", true, true)
 	c.publishAt("tight", "alice", []int{200_000, 600_000})
-	eventually(t, 3*time.Second, "alice to be registered first", func() bool {
-		return len(c.nodes["node-1"].Stats().Channels) == 1
+	// A publisher's place in the channel is settled when its first media
+	// arrives, not when it connects, so that is what to wait for. (Waiting
+	// only for the channel to exist let bob's media arrive first now and
+	// then, on a busy machine, and the test then watched the wrong video
+	// being paused.)
+	eventually(t, 5*time.Second, "alice's sound and picture to be in the channel first", func() bool {
+		chs := c.nodes["node-1"].Stats().Channels
+		return len(chs) == 1 && len(chs[0].Tracks) == 2
 	})
 	c.publishAt("tight", "bob", []int{200_000, 600_000})
 	link := newThrottle(t)
@@ -360,7 +366,9 @@ func TestPauseWhenNothingFits(t *testing.T) {
 		}
 	})
 	eventually(t, 15*time.Second, "both videos", func() bool {
-		return state("alice").Layer >= 0 && state("bob").Layer >= 0
+		a, okA := v.slot("alice")
+		b, okB := v.slot("bob")
+		return okA && okB && a.Layer >= 0 && b.Layer >= 0
 	})
 	if state("alice").Slot != 0 {
 		t.Fatalf("alice is in slot %d; the test expects her in the first", state("alice").Slot)
