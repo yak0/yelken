@@ -19,6 +19,7 @@ import (
 	"github.com/pion/webrtc/v4"
 
 	"yelken/internal/auth"
+	"yelken/internal/hooks"
 	"yelken/internal/httpx"
 	"yelken/internal/hub"
 	"yelken/internal/media"
@@ -43,6 +44,9 @@ type Options struct {
 	Release  func(channel string)
 	Draining func() bool
 	Guard    auth.Guard
+	// Events, if set, is told when publishers and channels come and go.
+	// It must not block.
+	Events func(typ, channel, publisher string)
 	// MaxPublishers caps the publishers on one channel. Each one is a
 	// stream every viewer of the channel may be sent.
 	MaxPublishers int
@@ -63,6 +67,12 @@ const unboundPrefix = "anon-"
 
 func New(o Options) *Ingest {
 	return &Ingest{o: o, sessions: map[string]*Publisher{}, byName: map[string]*Publisher{}, joining: map[string]int{}}
+}
+
+func (in *Ingest) event(typ, channel, publisher string) {
+	if in.o.Events != nil {
+		in.o.Events(typ, channel, publisher)
+	}
 }
 
 // reserve admits one more publisher to a channel if the cap allows, counting
@@ -274,6 +284,10 @@ func (in *Ingest) HandlePost(w http.ResponseWriter, r *http.Request) {
 	key := channel + "/" + name
 	in.mu.Lock()
 	old := in.byName[key]
+	first := true
+	for _, q := range in.sessions {
+		first = first && q.ch.Name != channel
+	}
 	in.sessions[p.id] = p
 	in.byName[key] = p
 	in.mu.Unlock()
@@ -282,6 +296,10 @@ func (in *Ingest) HandlePost(w http.ResponseWriter, r *http.Request) {
 	}
 	go p.run()
 	slog.Info("publisher joined", "channel", channel, "publisher", name)
+	if first {
+		in.event(hooks.ChannelStarted, channel, "")
+	}
+	in.event(hooks.PublisherJoined, channel, name)
 
 	w.Header().Set("Content-Type", "application/sdp")
 	w.Header().Set("Location", in.o.PublicURL+"/whip/"+channel+"/"+p.id)
@@ -464,6 +482,7 @@ func (p *Publisher) Close() {
 	}
 	key := p.ch.Name + "/" + p.name
 	p.in.mu.Lock()
+	_, registered := p.in.sessions[p.id] // false if it never finished joining
 	delete(p.in.sessions, p.id)
 	if p.in.byName[key] == p {
 		delete(p.in.byName, key)
@@ -481,6 +500,12 @@ func (p *Publisher) Close() {
 	// a publisher routed in that moment could take it to another origin.
 	if p.in.o.Release != nil && others == 0 {
 		p.in.o.Release(p.ch.Name)
+	}
+	if registered {
+		p.in.event(hooks.PublisherLeft, p.ch.Name, p.name)
+		if others == 0 {
+			p.in.event(hooks.ChannelEnded, p.ch.Name, "")
+		}
 	}
 	slog.Info("publisher left", "channel", p.ch.Name, "publisher", p.name)
 }

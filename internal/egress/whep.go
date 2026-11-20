@@ -69,6 +69,15 @@ func (e *Egress) snapshot() []*Viewer {
 	return out
 }
 
+// CountByChannel returns how many viewers each channel has on this node.
+func (e *Egress) CountByChannel() map[string]int {
+	out := map[string]int{}
+	for _, v := range e.snapshot() {
+		out[v.ch.Name]++
+	}
+	return out
+}
+
 // Kick disconnects every viewer of a channel and returns how many there
 // were.
 func (e *Egress) Kick(channel string) int {

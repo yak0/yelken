@@ -229,6 +229,15 @@ started with `-rtc-tcp :443`. ICE prefers UDP, so everyone else is unaffected.
 `-rtc-ipv6` also serves media over IPv6, on the same port number; those
 sockets are not batched yet.
 
+**For the application around it.** The router's `GET /channels/<name>` says
+whether a channel is live, on which origin, and how many are watching across
+every node. A node started with `-webhook <url>` posts a JSON event there
+when a channel starts or ends and when a publisher joins or leaves, signed
+with `-webhook-secret` in the `X-Yelken-Signature` header (hex HMAC-SHA256 of
+the body). Events are delivered in order, off the media path, with a few
+retries, and are dropped rather than queued without limit if the receiver
+stays down.
+
 **Metrics** are at `/metrics` in the Prometheus text format: viewers,
 publishers, channels, bytes and packets sent and resent, packets dropped by
 overloaded workers, relay links, and process CPU, heap and goroutines.
@@ -351,6 +360,8 @@ front of them. `Dockerfile` builds a small image with both binaries.
 - viewers over IPv6, IPv4 viewers on a node that also serves IPv6, and a
   publisher that lists its layers highest first
 - a relay bound to the wildcard address, as in production
+- webhooks arriving in order with a valid signature, and the router's
+  channel summary adding viewers up across three nodes
 
 Six fuzzers cover the RTP and VP9 parsers, the token verifier, the relay
 datagram handlers and the SDP readers. Fuzzing the token verifier found two
@@ -534,6 +545,7 @@ cmd/yelken-load  load generator
 internal/media     packet, keyframe detection, shared packet history
 internal/hub       channels, tracks, worker pool
 internal/auth      publish and view tokens
+internal/hooks     webhooks
 internal/ingest    WHIP
 internal/egress    WHEP, per-viewer streams, slots
 internal/relay     node-to-node protocol

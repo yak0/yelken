@@ -52,6 +52,8 @@ func main() {
 		publicIPs  = flag.String("public-ip", "", "comma separated public IPs to advertise to clients")
 		loopback   = flag.Bool("loopback", false, "advertise 127.0.0.1 to clients, for local testing")
 		codec      = flag.String("video-codec", "vp8", "video codec for the whole cluster: vp8, h264, vp9, av1")
+		webhook    = flag.String("webhook", "", "URL that publisher and channel events are posted to as JSON")
+		hookSecret = flag.String("webhook-secret", "", "secret that signs webhook bodies (header X-Yelken-Signature)")
 		tlsCert    = flag.String("tls-cert", "", "certificate file; with -tls-key, serve HTTPS")
 		tlsKey     = flag.String("tls-key", "", "private key file for -tls-cert")
 		fanout     = flag.Int("relay-fanout", 16, "most nodes that pull a channel directly from one node before edges start pulling from each other")
@@ -129,6 +131,7 @@ func main() {
 			HTTPAddr: *httpAddr, PublicURL: *publicURL,
 			RelayAddr: *relayAddr, RelayAdvertise: *relayAdv, Secret: *secret,
 			AuthSecret: *authSecret, AdminToken: *adminToken, MaxPublishers: *maxPubs,
+			WebhookURL: *webhook, WebhookSecret: *hookSecret,
 			TLSCert: *tlsCert, TLSKey: *tlsKey, RelayFanout: *fanout, Heartbeat: *heartbeat,
 			RTC:   rtc.Config{UDPPort: *udpPort, PublicIPs: ips, Loopback: *loopback, VideoCodec: *codec, DisableBWE: *noBWE, TCPAddr: *tcpAddr, NoBatchSends: *noBatch, Estimator: *estimator, IPv6: *ipv6},
 			Slots: *slots, MaxViewers: *maxViewers, KeyframeInterval: *keyframes,

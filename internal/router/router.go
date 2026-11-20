@@ -55,6 +55,35 @@ func (rt *Router) Handler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(nodes)
 	})
+	// What an application shows next to a stream: is it live, and how many
+	// are watching, added up across every node carrying it.
+	mux.HandleFunc("GET /channels/{channel}", func(w http.ResponseWriter, r *http.Request) {
+		if httpx.CORS(w, r) {
+			return
+		}
+		if t := rt.AdminToken; t != "" && subtle.ConstantTimeCompare([]byte(auth.FromRequest(r)), []byte(t)) != 1 {
+			http.Error(w, "admin token required", http.StatusUnauthorized)
+			return
+		}
+		channel := r.PathValue("channel")
+		if !httpx.ValidName(channel) {
+			http.Error(w, "invalid channel name", http.StatusBadRequest)
+			return
+		}
+		nodes, _ := rt.snapshot(r.Context())
+		info := ChannelInfo{Channel: channel}
+		for _, n := range nodes {
+			info.Viewers += n.ChannelViewers[channel]
+			if hops, ok := n.Hops[channel]; ok {
+				info.Nodes++
+				if hops == 0 {
+					info.Live, info.Origin = true, n.ID
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(info)
+	})
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
 	if rt.Static != nil {
 		mux.Handle("/", http.FileServerFS(rt.Static))
@@ -167,6 +196,15 @@ func (rt *Router) handleWHIP(w http.ResponseWriter, r *http.Request) {
 func redirect(w http.ResponseWriter, r *http.Request, n registry.NodeInfo) {
 	w.Header().Set("Location", httpx.RedirectURL(n.HTTPURL, r))
 	w.WriteHeader(http.StatusTemporaryRedirect)
+}
+
+// ChannelInfo is the cluster-wide view of one channel.
+type ChannelInfo struct {
+	Channel string `json:"channel"`
+	Live    bool   `json:"live"`             // an origin is receiving it
+	Origin  string `json:"origin,omitempty"` // which one
+	Viewers int    `json:"viewers"`          // across all nodes
+	Nodes   int    `json:"nodes"`            // nodes carrying it
 }
 
 // PickEdge chooses the edge for a new viewer. In order of weight: same

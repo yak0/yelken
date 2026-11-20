@@ -24,6 +24,8 @@ type NodeInfo struct {
 	Draining    bool     `json:"draining,omitempty"`
 	Overloaded  bool     `json:"overloaded,omitempty"` // dropped media since its last heartbeat
 	Channels    []string `json:"channels,omitempty"`   // channels it currently carries
+	// ChannelViewers counts this node's viewers per channel.
+	ChannelViewers map[string]int `json:"channel_viewers,omitempty"`
 	// Hops gives, for each carried channel, how many relay links separate
 	// the node from the channel's origin.
 	Hops map[string]int `json:"hops,omitempty"`

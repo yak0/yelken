@@ -22,6 +22,7 @@ import (
 
 	"yelken/internal/auth"
 	"yelken/internal/egress"
+	"yelken/internal/hooks"
 	"yelken/internal/httpx"
 	"yelken/internal/hub"
 	"yelken/internal/ingest"
@@ -46,6 +47,8 @@ type Config struct {
 	AuthSecret     string // signs publish and view tokens; empty leaves the node open
 	AdminToken     string // required for /admin, /stats and /metrics when set
 	MaxPublishers  int    // publishers allowed on one channel
+	WebhookURL     string // where publisher and channel events are posted; empty for none
+	WebhookSecret  string // signs webhook bodies
 	TLSCert        string // certificate and key files; with both set the HTTP port serves HTTPS
 	TLSKey         string
 	// RelayFanout is the most nodes that should pull a channel directly
@@ -108,6 +111,7 @@ type Node struct {
 	relay  *relay.Server
 	ingest *ingest.Ingest
 	egress *egress.Egress
+	hooks  *hooks.Sender
 	http   *http.Server
 
 	draining atomic.Bool
@@ -185,6 +189,7 @@ func Start(cfg Config) (*Node, error) {
 	n.hub = hub.New(hub.NewPool(cfg.Workers, 8192))
 	n.hub.OnDemand = n.onDemand
 	n.hub.Pool.AfterJob = engine.Flush
+	n.hooks = hooks.New(cfg.WebhookURL, cfg.WebhookSecret, cfg.ID)
 	n.mux = relay.NewMux(relayUDP)
 	if n.relay, err = relay.NewServer(n.hub, n.mux, relayLn, cfg.Secret); err != nil {
 		return nil, err
@@ -217,6 +222,7 @@ func Start(cfg Config) (*Node, error) {
 		},
 		Draining: n.draining.Load,
 		Guard:    auth.Guard{Secret: []byte(cfg.AuthSecret)},
+		Events:   n.hooks.Send,
 
 		MaxPublishers: cfg.MaxPublishers,
 	})
@@ -358,6 +364,7 @@ func (n *Node) info() registry.NodeInfo {
 		HTTPURL: n.cfg.PublicURL, RelayAddr: n.cfg.RelayAdvertise,
 		Viewers: n.egress.Count(), MaxViewers: n.cfg.MaxViewers, Publishers: n.ingest.Count(),
 		Draining: n.draining.Load(), Downstreams: n.relay.Downstreams(),
+		ChannelViewers: n.egress.CountByChannel(),
 	}
 	// Dropping media means this node has more viewers than it can serve.
 	// Saying so makes the router send new ones elsewhere.
@@ -707,6 +714,12 @@ func (n *Node) shutdown(clean bool) {
 	n.mux.Close()
 	n.engine.Close()
 	n.hub.Pool.Close()
+	// Events already queued get a moment to go out; "channel ended" is the
+	// one a backend most needs when a node is shut down.
+	if n.hooks != nil && clean {
+		time.Sleep(300 * time.Millisecond)
+	}
+	n.hooks.Close()
 	close(n.done)
 }
 
