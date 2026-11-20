@@ -97,8 +97,12 @@ renegotiate. A data channel tells the client who is in which slot and lets it
 cap or pause a slot's video. A publisher normally goes in the slot matching
 its position in the channel, which is the same for every viewer and does not
 move. A viewer with fewer slots than the channel has positions in use, such
-as a stock WHEP player with one audio and one video section, is given
-whoever fits in the slots it has rather than nothing.
+as a stock WHEP player with one audio and one video section, is shown whoever
+fits rather than nothing: a publisher with no slot of its own is a guest in
+any slot that is free, gives it up when the publisher that slot belongs to
+arrives, and one that could not be placed at all gets the next slot to come
+free. Viewers with the same number of slots show the same publishers,
+whenever they joined.
 
 Each outgoing stream forwards one simulcast layer and rewrites sequence
 numbers and timestamps, so the viewer sees one continuous stream across layer
@@ -352,7 +356,9 @@ front of them. `Dockerfile` builds a small image with both binaries.
 - a client-chosen name marked so it cannot pass for a token's name
 - admin endpoints refusing everything on a node with no admin token
 - a one-slot viewer shown a publisher that sits in the channel's second
-  position
+  position; and three publishers on two-slot viewers, where early and late
+  viewers show the same two, the third takes over when one leaves, and gives
+  the slot back when it returns
 - streams of 140,000 packets, through two wraps of the 16-bit sequence
   number, for audio, simulcast and scalable video, with NACKs answered
   throughout

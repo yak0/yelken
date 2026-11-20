@@ -241,7 +241,28 @@ func (in *Ingest) HandlePost(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "channel has the most publishers it allows", http.StatusConflict)
 		return
 	}
-	defer in.unreserve(channel)
+	joined := false
+	defer func() {
+		in.unreserve(channel)
+		if joined || in.o.Release == nil {
+			return
+		}
+		// The join failed after the channel was claimed for it. If nobody
+		// else is publishing or joining here, give the claim back now
+		// rather than leave the channel pointing at this node until the
+		// claim runs out.
+		in.mu.Lock()
+		others := in.joining[channel]
+		for _, q := range in.sessions {
+			if q.ch.Name == channel {
+				others++
+			}
+		}
+		in.mu.Unlock()
+		if others == 0 {
+			in.o.Release(channel)
+		}
+	}()
 
 	pc, err := in.o.Engine.Ingest.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
@@ -294,6 +315,7 @@ func (in *Ingest) HandlePost(w http.ResponseWriter, r *http.Request) {
 	if old != nil {
 		old.Close()
 	}
+	joined = true
 	go p.run()
 	slog.Info("publisher joined", "channel", channel, "publisher", name)
 	if first {

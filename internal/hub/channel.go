@@ -144,7 +144,13 @@ func (c *Channel) Subscribe(o Observer) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.observers[o] = struct{}{}
-	for _, t := range c.sortedLocked() {
+	// In slot order, so that an observer with room for only some of the
+	// publishers is offered the same ones whenever it arrives.
+	tracks := c.sortedLocked()
+	sort.SliceStable(tracks, func(i, j int) bool {
+		return c.slots[tracks[i].Info.Publisher].idx < c.slots[tracks[j].Info.Publisher].idx
+	})
+	for _, t := range tracks {
 		o.TrackAdded(t, c.slots[t.Info.Publisher].idx)
 	}
 }

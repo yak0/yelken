@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -115,17 +116,19 @@ type slot struct {
 
 // Viewer is one WHEP session.
 type Viewer struct {
-	e      *Egress
-	id     string
-	ch     *hub.Channel
-	pc     *webrtc.PeerConnection
-	worker int
-	slots  []slot
-	ownMu  sync.Mutex
-	owners []string // which publisher holds each slot, "" if none
-	notify chan struct{}
-	stop   chan struct{}
-	ctl    control // touched only by the run goroutine
+	e         *Egress
+	id        string
+	ch        *hub.Channel
+	pc        *webrtc.PeerConnection
+	worker    int
+	slots     []slot
+	ownMu     sync.Mutex
+	owners    []string       // which publisher holds each slot, "" if none
+	positions []int          // the channel position that publisher was placed with
+	waiting   []waitingTrack // tracks of publishers there is no slot for yet
+	notify    chan struct{}
+	stop      chan struct{}
+	ctl       control // touched only by the run goroutine
 
 	mu            sync.Mutex
 	dc            *webrtc.DataChannel
@@ -179,7 +182,7 @@ func (e *Egress) HandlePost(w http.ResponseWriter, r *http.Request) {
 		ctl:    control{est: est, hold: holdBase},
 		ch:     e.o.Hub.Get(channel),
 		slots:  make([]slot, max(audio, video)),
-		owners: make([]string, max(audio, video)),
+		owners: make([]string, max(audio, video)), positions: make([]int, max(audio, video)),
 		notify: make(chan struct{}, 1), stop: make(chan struct{}),
 	}
 	senders := map[*webrtc.RTPSender]*Downtrack{}
@@ -327,90 +330,164 @@ func (v *Viewer) downtrack(kind hub.Kind, idx int) *Downtrack {
 	return v.slots[idx].video
 }
 
-// place decides which of the viewer's slots a publisher goes in. Normally
-// that is the publisher's position in the channel, which is the same for
-// every viewer and does not move. But a viewer may have fewer slots than the
-// channel has positions in use: a stock player has one, and a publisher can
-// be sitting in the channel's second position because the first is being
-// kept for someone who has just left. Rather than show such a viewer
-// nothing, the publisher goes in any slot the viewer has free.
-func (v *Viewer) place(publisher string, idx int) int {
+// Placement.
+//
+// A publisher normally goes in the viewer slot matching its position in the
+// channel, which is the same for every viewer and does not move. A viewer
+// may have fewer slots than the channel has positions in use: a stock player
+// has one, and a publisher can be sitting in the channel's second position
+// because the first is being kept for someone who has just left. Rather than
+// show such a viewer nothing, a publisher without a slot of its own is put,
+// as a guest, in any slot the viewer has free. A guest gives the slot up the
+// moment the publisher it belongs to arrives, and a publisher that could not
+// be placed at all waits and is offered the next slot to come free. The
+// result is that viewers with the same number of slots show the same
+// publishers, whenever they joined.
+//
+// TrackAdded and TrackRemoved are called one at a time with the channel
+// locked, so this state needs no lock of its own beyond ownMu, which lets
+// other goroutines read it.
+
+type waitingTrack struct {
+	t   *hub.Track
+	idx int
+}
+
+// place returns the slot for a publisher whose channel position is idx, or
+// -1 if the viewer has no room. If the publisher's own slot is held by a
+// guest, the guest's tracks are returned so the caller can move them.
+func (v *Viewer) place(publisher string, idx int) (slot int, evicted []*hub.Track, guestIdx int) {
 	v.ownMu.Lock()
 	defer v.ownMu.Unlock()
 	for j, name := range v.owners {
 		if name == publisher {
-			return j
+			return j, nil, 0
 		}
 	}
-	if idx < 0 || idx >= len(v.owners) || v.owners[idx] != "" {
-		idx = -1
+	own := idx >= 0 && idx < len(v.owners)
+	switch {
+	case own && v.owners[idx] == "":
+		slot = idx
+	case own && v.positions[idx] != idx:
+		// Its own slot, with a guest in it.
+		slot, guestIdx = idx, v.positions[idx]
+		for _, d := range []*Downtrack{v.slots[idx].audio, v.slots[idx].video} {
+			if d == nil {
+				continue
+			}
+			if t, _, _, _ := d.State(); t != nil {
+				evicted = append(evicted, t)
+			}
+		}
+	default:
+		slot = -1
 		for j, name := range v.owners {
 			if name == "" {
-				idx = j
+				slot = j
 				break
 			}
 		}
 	}
-	if idx >= 0 {
-		v.owners[idx] = publisher
+	if slot >= 0 {
+		v.owners[slot], v.positions[slot] = publisher, idx
 	}
-	return idx
+	return slot, evicted, guestIdx
 }
 
-// vacate frees a publisher's slot once neither of its streams is bound.
-func (v *Viewer) vacate(publisher string, idx int) {
+// vacate frees a publisher's slot once neither of its streams is bound, and
+// reports whether it did.
+func (v *Viewer) vacate(publisher string, idx int) bool {
 	s := v.slots[idx]
 	for _, d := range []*Downtrack{s.audio, s.video} {
 		if d != nil {
 			if t, _, _, _ := d.State(); t != nil {
-				return
+				return false
 			}
 		}
 	}
 	v.ownMu.Lock()
-	if v.owners[idx] == publisher {
-		v.owners[idx] = ""
+	defer v.ownMu.Unlock()
+	if v.owners[idx] != publisher {
+		return false
 	}
-	v.ownMu.Unlock()
+	v.owners[idx] = ""
+	return true
+}
+
+func (v *Viewer) unbind(t *hub.Track, slot int) {
+	if d := v.downtrack(t.Info.Kind, slot); d != nil {
+		t.RemoveSink(v.worker, d)
+		d.Unbind(t)
+	}
 }
 
 // TrackAdded implements hub.Observer.
 func (v *Viewer) TrackAdded(t *hub.Track, idx int) {
-	idx = v.place(t.Info.Publisher, idx)
-	d := v.downtrack(t.Info.Kind, idx)
-	if d == nil {
-		if idx >= 0 {
-			v.vacate(t.Info.Publisher, idx)
-		}
-		return // more publishers than this viewer has slots for
+	slot, evicted, guestIdx := v.place(t.Info.Publisher, idx)
+	if slot < 0 {
+		v.waiting = append(v.waiting, waitingTrack{t, idx})
+		return // more publishers than this viewer has slots for, for now
 	}
-	if !strings.EqualFold(t.Info.Mime, d.local.Codec().MimeType) {
+	for _, g := range evicted {
+		v.unbind(g, slot)
+	}
+	d := v.downtrack(t.Info.Kind, slot)
+	if d != nil && !strings.EqualFold(t.Info.Mime, d.local.Codec().MimeType) {
 		slog.Warn("track codec differs from the cluster codec; not forwarded", "track", t.Info.ID, "mime", t.Info.Mime)
-		v.vacate(t.Info.Publisher, idx)
-		return
+		d = nil
 	}
-	d.Bind(t)
-	t.AddSink(v.worker, d)
+	if d != nil {
+		d.Bind(t)
+		t.AddSink(v.worker, d)
+	} else {
+		v.vacate(t.Info.Publisher, slot)
+	}
+	// The guest goes wherever there is room, or waits.
+	for _, g := range evicted {
+		v.TrackAdded(g, guestIdx)
+	}
 	v.poke()
 }
 
 // TrackRemoved implements hub.Observer.
 func (v *Viewer) TrackRemoved(t *hub.Track, _ int) {
+	for i, w := range v.waiting {
+		if w.t == t {
+			v.waiting = append(v.waiting[:i], v.waiting[i+1:]...)
+			return
+		}
+	}
 	v.ownMu.Lock()
-	idx := -1
+	slot := -1
 	for j, name := range v.owners {
 		if name == t.Info.Publisher {
-			idx = j
+			slot = j
 		}
 	}
 	v.ownMu.Unlock()
-	d := v.downtrack(t.Info.Kind, idx)
-	if d == nil {
+	if slot < 0 {
 		return
 	}
-	t.RemoveSink(v.worker, d)
-	d.Unbind(t)
-	v.vacate(t.Info.Publisher, idx)
+	v.unbind(t, slot)
+	v.mu.Lock()
+	closing := v.closed
+	v.mu.Unlock()
+	if v.vacate(t.Info.Publisher, slot) && !closing {
+		// A slot has come free. Whoever has been waiting is offered it, in
+		// channel order, which is the order they would have been placed in
+		// had they all been there from the start.
+		waiting := v.waiting
+		v.waiting = nil
+		sort.SliceStable(waiting, func(i, j int) bool {
+			if waiting[i].idx != waiting[j].idx {
+				return waiting[i].idx < waiting[j].idx
+			}
+			return waiting[i].t.Info.ID < waiting[j].t.Info.ID
+		})
+		for _, w := range waiting {
+			v.TrackAdded(w.t, w.idx)
+		}
+	}
 	v.poke()
 }
 

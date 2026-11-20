@@ -246,6 +246,12 @@ func (c *Client) handleControl(m message) {
 	c.mu.Unlock()
 	// Channel calls happen outside c.mu: observers may ask for a keyframe,
 	// which comes straight back into this client.
+	// Tracks that have gone are withdrawn first and whatever else happens:
+	// they are no longer in c.rx, so nothing else will ever remove them.
+	for _, t := range removed {
+		c.ids.Delete(t)
+		c.ch.RemoveTrack(t)
+	}
 	for _, t := range added {
 		c.ch.AddTrack(t)
 	}
@@ -260,11 +266,6 @@ func (c *Client) handleControl(m message) {
 			c.ids.Delete(t)
 			c.ch.RemoveTrack(t)
 		}
-		return
-	}
-	for _, t := range removed {
-		c.ids.Delete(t)
-		c.ch.RemoveTrack(t)
 	}
 }
 

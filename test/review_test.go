@@ -244,3 +244,54 @@ func TestIPv4StillWorksWithIPv6On(t *testing.T) {
 		return count > 20
 	})
 }
+
+// Three publishers and viewers with two slots. Who a viewer shows must not
+// depend on when it joined, and when a shown publisher leaves, the one that
+// had no room takes its place.
+func TestSlotsAreTheSameForEveryViewer(t *testing.T) {
+	c := newCluster(t)
+	c.start("node-1", true, true)
+	zed := c.publish("trio", "zed", 1) // first, so position 0, though last by name
+	early := c.watch("trio", 2)
+	eventually(t, 3*time.Second, "the early viewer to see zed", func() bool { _, ok := early.slot("zed"); return ok })
+	c.publish("trio", "amy", 1)
+	eventually(t, 3*time.Second, "the early viewer to see amy", func() bool { _, ok := early.slot("amy"); return ok })
+	c.publish("trio", "bob", 1)
+	time.Sleep(300 * time.Millisecond)
+	late := c.watch("trio", 2)
+
+	shows := func(v *viewer) string {
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		var names []string
+		for _, s := range v.slots {
+			names = append(names, s.Publisher)
+		}
+		return strings.Join(names, ",")
+	}
+	eventually(t, 5*time.Second, "both viewers to show zed and amy in the same slots", func() bool {
+		return shows(early) == "zed,amy" && shows(late) == "zed,amy"
+	})
+
+	// zed leaves: bob, who had no room, is shown in his place by both.
+	zed.Close()
+	eventually(t, 5*time.Second, "bob to take the freed slot for both viewers", func() bool {
+		return shows(early) == "bob,amy" && shows(late) == "bob,amy"
+	})
+	eventually(t, 5*time.Second, "bob's video to flow to both", func() bool {
+		a, _, _ := early.video("bob").snapshot(0)
+		b, _, _ := late.video("bob").snapshot(0)
+		return a > 10 && b > 10
+	})
+
+	// zed returns to his own position and takes it back from the guest.
+	c.publish("trio", "zed", 1)
+	eventually(t, 5*time.Second, "zed to be back in his slot for both viewers", func() bool {
+		return shows(early) == "zed,amy" && shows(late) == "zed,amy"
+	})
+	eventually(t, 5*time.Second, "zed's video to flow again", func() bool {
+		s := early.video("zed")
+		n, _, _ := s.snapshot(0)
+		return n > 10
+	})
+}

@@ -173,3 +173,28 @@ func TestSVCLayerSelection(t *testing.T) {
 		t.Errorf("retransmission lost its marker: %q", got)
 	}
 }
+
+// The last packet of a picture's top forwarded layer arrives late, after the
+// viewer has been moved down a layer and the next picture has begun. It
+// still closes its own picture and must say so: judged by the layer in force
+// now, it would go out unmarked, and the viewer would never see that picture
+// end.
+func TestSVCLatePacketKeepsItsEndOfPictureMark(t *testing.T) {
+	r := newSVCRig(t)
+	r.d.SetLimit(1)
+	r.deliver(r.picture(false)...) // nothing forwarded; the track learns it is scalable
+	r.deliver(r.picture(true)...)
+	if got := r.take(); got != "0:media 1:media 2:media 3:media+mark" {
+		t.Fatalf("keyframe on the lower two layers: %q", got)
+	}
+	p := r.picture(false)
+	r.deliver(p[0], p[1], p[2], p[4], p[5]) // p[3], the last packet of layer 1, is missing
+	r.d.SetLimit(0)
+	r.d.Tick(r.arrival)
+	r.deliver(r.picture(false)...) // the next picture, now on layer 0 only
+	r.deliver(p[3])
+	want := "0:media 1:media 2:media 4:media 5:media+mark 3:media+mark"
+	if got := r.take(); got != want {
+		t.Errorf("late end of a picture after a down-switch\n  sent %q\n  want %q", got, want)
+	}
+}

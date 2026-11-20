@@ -117,10 +117,11 @@ const markSpan = 2048
 // arrives late has to be numbered by the distance that applied at its place
 // in the stream, not the current one.
 type srcEntry struct {
-	seq   uint16
-	off   uint16
-	state uint8
-	limit int8 // the layer being forwarded when the number was held
+	seq    uint16
+	off    uint16
+	state  uint8
+	limit  int8 // the layer being forwarded when the number was held
+	rising bool // and whether the stream was climbing within that picture
 }
 
 const (
@@ -353,10 +354,11 @@ func (d *Downtrack) svcPacket(p *media.Packet) {
 		// the stream, not the one being forwarded now: its picture's other
 		// packets were kept or dropped by that rule.
 		if int(p.Spatial) <= int(e.limit) {
-			// The end-of-picture mark is only added if the layer in force
-			// has not changed since: if the stream climbed within that
-			// picture, more of the picture follows this packet.
-			d.forwardAt(p, e.off, p.Header.Marker || (p.End && int(p.Spatial) == int(e.limit) && int(e.limit) == d.cur && !d.rising))
+			// The same goes for the end-of-picture mark: it belongs on
+			// this packet if it closed the highest layer then being sent,
+			// unless the stream was climbing within that picture, in which
+			// case more of the picture followed.
+			d.forwardAt(p, e.off, p.Header.Marker || (p.End && int(p.Spatial) == int(e.limit) && !e.rising))
 		} else {
 			d.pad(seq + e.off)
 		}
@@ -368,7 +370,7 @@ func (d *Downtrack) svcPacket(p *media.Packet) {
 		d.srcRing = [srcRingSize]srcEntry{}
 	} else {
 		for g := d.high + 1; g != seq; g++ {
-			d.srcRing[g%srcRingSize] = srcEntry{seq: g, off: d.seqOff, state: srcReserved, limit: int8(d.cur)}
+			d.srcRing[g%srcRingSize] = srcEntry{seq: g, off: d.seqOff, state: srcReserved, limit: int8(d.cur), rising: d.rising}
 		}
 	}
 	d.high = seq
