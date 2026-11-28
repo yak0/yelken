@@ -872,8 +872,18 @@ func TestViewerOverIPv6(t *testing.T) {
 	if !usable {
 		t.Skipf("none of the client's IPv6 addresses %v can exchange packets with [::1] on this machine", addrs)
 	}
+	// Twice: with sends handed to the kernel in batches, which is how a
+	// node runs on Linux, and one at a time. If only one of the two fails,
+	// that says where to look.
+	for _, batched := range []bool{true, false} {
+		name := map[bool]string{true: "batched sends", false: "one send at a time"}[batched]
+		t.Run(name, func(t *testing.T) { viewerOverIPv6(t, addrs, !batched) })
+	}
+}
+
+func viewerOverIPv6(t *testing.T, addrs []string, noBatch bool) {
 	c := newCluster(t)
-	c.start("node-1", true, true, func(cfg *node.Config) { cfg.RTC.IPv6 = true })
+	n := c.start("node-1", true, true, func(cfg *node.Config) { cfg.RTC.IPv6, cfg.RTC.NoBatchSends = true, noBatch })
 	c.publish("six", "alice", 1)
 
 	v, err := startViewerWith(t, synth.APIOver(false, webrtc.NetworkTypeUDP6), c.whep("six"), 1, nil)
@@ -881,6 +891,25 @@ func TestViewerOverIPv6(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(v.Close)
+	// If it fails, say what the connection looked like from the client:
+	// which addresses it had, how far each pairing got, and whether the
+	// node thinks it has a viewer at all.
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		t.Logf("client addresses %v; connection %s, ICE %s; node has %d viewers", addrs,
+			v.pc.ConnectionState(), v.pc.ICEConnectionState(), n.Stats().Viewers)
+		for _, s := range v.pc.GetStats() {
+			switch st := s.(type) {
+			case webrtc.ICECandidateStats:
+				t.Logf("  %s %s [%s]:%d %s", st.Type, st.CandidateType, st.IP, st.Port, st.Protocol)
+			case webrtc.ICECandidatePairStats:
+				t.Logf("  pair %s nominated=%v sent %d bytes, received %d; requests sent %d, responses received %d",
+					st.State, st.Nominated, st.BytesSent, st.BytesReceived, st.RequestsSent, st.ResponsesReceived)
+			}
+		}
+	})
 	eventually(t, 8*time.Second, "video over IPv6", func() bool {
 		n, _, _ := v.video("alice").snapshot(0)
 		return n > 30
