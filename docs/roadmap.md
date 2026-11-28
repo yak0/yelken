@@ -29,6 +29,13 @@ These are known gaps, roughly in the order they matter:
   climbing to forfeits that keyframe, and the viewer waits for the next. The
   first viewer of a scalable track that nobody was watching starts on its
   lowest layer and climbs at the next keyframe.
+- **Nothing has run on amd64 except the tests.** Every load figure was
+  taken on ARM. The first CI run, on amd64, found that the node did not
+  build there at all (a socket option the standard library defines on ARM
+  only), which says how much the rest is worth until it is measured on the
+  machines it is meant for. IPv6 has been exercised on macOS and on ARM
+  Linux; the hosted CI runners have only link-local IPv6 addresses, so the
+  IPv6 test is skipped there.
 - **The light estimator on real networks.** It passes the simulated
   bottleneck tests and the load test, and ran against Chrome on loopback for
   24 seconds without a false alarm. It has not met a real mobile or Wi-Fi
