@@ -801,6 +801,37 @@ func TestSVCOverLossyRelay(t *testing.T) {
 	}
 }
 
+// roundTripToLoopback6 reports whether a UDP packet sent from addr reaches a
+// socket on [::1] and the reply reaches addr.
+func roundTripToLoopback6(addr string) bool {
+	server, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
+	if err != nil {
+		return false
+	}
+	defer server.Close()
+	client, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.ParseIP(addr)})
+	if err != nil {
+		return false
+	}
+	defer client.Close()
+	deadline := time.Now().Add(500 * time.Millisecond)
+	server.SetDeadline(deadline)
+	client.SetDeadline(deadline)
+	if _, err := client.WriteToUDP([]byte("ping"), server.LocalAddr().(*net.UDPAddr)); err != nil {
+		return false
+	}
+	buf := make([]byte, 16)
+	n, from, err := server.ReadFromUDP(buf)
+	if err != nil || string(buf[:n]) != "ping" {
+		return false
+	}
+	if _, err := server.WriteToUDP([]byte("pong"), from); err != nil {
+		return false
+	}
+	n, _, err = client.ReadFromUDP(buf)
+	return err == nil && string(buf[:n]) == "pong"
+}
+
 // A viewer with only IPv6 gets the stream over IPv6.
 func TestViewerOverIPv6(t *testing.T) {
 	if probe, err := net.ListenPacket("udp6", "[::1]:0"); err != nil {
@@ -817,15 +848,29 @@ func TestViewerOverIPv6(t *testing.T) {
 	}
 	trial.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly})
 	_, err = offerFor(trial)
-	local := 0
+	var addrs []string
 	for _, s := range trial.GetStats() {
-		if _, ok := s.(webrtc.ICECandidateStats); ok {
-			local++
+		if cand, ok := s.(webrtc.ICECandidateStats); ok {
+			addrs = append(addrs, cand.IP)
 		}
 	}
 	trial.Close()
-	if err != nil || local == 0 {
+	if err != nil || len(addrs) == 0 {
 		t.Skip("the test client cannot gather an IPv6 candidate on this machine")
+	}
+	// Having an address is not the same as being able to use it. The node
+	// in this test listens on the loopback address, so a packet has to get
+	// from one of the client's addresses to [::1] and an answer has to get
+	// back. Some machines have an IPv6 address on an interface and no
+	// working IPv6 behind it; hosted CI runners are among them. Plain
+	// sockets settle it, with nothing of the node's involved, so that a
+	// failure after this point is the node's.
+	usable := false
+	for _, addr := range addrs {
+		usable = usable || roundTripToLoopback6(addr)
+	}
+	if !usable {
+		t.Skipf("none of the client's IPv6 addresses %v can exchange packets with [::1] on this machine", addrs)
 	}
 	c := newCluster(t)
 	c.start("node-1", true, true, func(cfg *node.Config) { cfg.RTC.IPv6 = true })
