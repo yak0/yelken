@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 430" width="960" height="430" role="img" aria-labelledby="t d" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title id="t">How a Yelken cluster is laid out</title>
+  <desc id="d">A publisher sends WebRTC to an origin. The origin relays the stream over sealed UDP to edges. Edges send WebRTC to thousands of viewers. Publishers and viewers first ask a router, which redirects them to a node. Every node writes a heartbeat to a registry.</desc>
+  <defs>
+    <marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#0a6e8a"/></marker>
+    <marker id="c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#a85a00"/></marker>
+    <marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#6747a6"/></marker>
+  </defs>
+  <g fill="#ffffff" stroke="#1f2328" stroke-width="1.4">
+    <rect x="400" y="22" width="160" height="56" rx="6"/>
+    <rect x="20" y="170" width="130" height="70" rx="6"/>
+    <rect x="810" y="110" width="130" height="70" rx="6"/>
+    <rect x="810" y="230" width="130" height="70" rx="6"/>
+    <rect x="400" y="340" width="160" height="52" rx="6"/>
+  </g>
+  <g fill="#e6f1f5" stroke="#0a6e8a" stroke-width="1.6">
+    <rect x="250" y="160" width="170" height="90" rx="6"/>
+    <rect x="560" y="110" width="150" height="70" rx="6"/>
+    <rect x="560" y="230" width="150" height="70" rx="6"/>
+  </g>
+  <g fill="#1f2328" font-size="14" font-weight="600" text-anchor="middle">
+    <text x="480" y="46">Router</text>
+    <text x="85" y="200">Publisher</text>
+    <text x="335" y="192">Origin</text>
+    <text x="635" y="140">Edge</text>
+    <text x="635" y="260">Edge</text>
+    <text x="875" y="140">Viewers</text>
+    <text x="875" y="260">Viewers</text>
+    <text x="480" y="362">Registry</text>
+  </g>
+  <g fill="#59636e" font-size="11.5" text-anchor="middle">
+    <text x="480" y="64">HTTP 307, stateless</text>
+    <text x="85" y="218">browser or encoder</text>
+    <text x="335" y="210">WHIP ingest</text>
+    <text x="335" y="226">owns the channel</text>
+    <text x="635" y="158">WHEP egress</text>
+    <text x="635" y="278">WHEP egress</text>
+    <text x="875" y="158">thousands</text>
+    <text x="875" y="278">thousands</text>
+    <text x="480" y="380">Redis, every entry expires</text>
+  </g>
+  <g fill="none" stroke="#0a6e8a" stroke-width="2.2">
+    <line x1="150" y1="205" x2="248" y2="205" marker-end="url(#m)"/>
+    <line x1="420" y1="188" x2="558" y2="150" marker-end="url(#m)"/>
+    <line x1="420" y1="222" x2="558" y2="260" marker-end="url(#m)"/>
+    <line x1="710" y1="145" x2="808" y2="145" marker-end="url(#m)"/>
+    <line x1="710" y1="265" x2="808" y2="265" marker-end="url(#m)"/>
+  </g>
+  <g fill="#0a6e8a" font-size="12" font-weight="500" text-anchor="middle">
+    <text x="199" y="196">WebRTC</text>
+    <text x="484" y="142">relay, sealed UDP</text>
+    <text x="759" y="136">WebRTC</text>
+    <text x="759" y="256">WebRTC</text>
+  </g>
+  <g fill="none" stroke="#a85a00" stroke-width="1.6" stroke-dasharray="6 4">
+    <path d="M85 170 V50 H398" marker-end="url(#c)"/>
+    <path d="M875 110 V50 H562" marker-end="url(#c)"/>
+  </g>
+  <g fill="#a85a00" font-size="12" font-weight="500" text-anchor="middle">
+    <text x="240" y="40">POST /whip, redirected</text>
+    <text x="720" y="40">POST /whep, redirected</text>
+  </g>
+  <g fill="none" stroke="#6747a6" stroke-width="1.6" stroke-dasharray="2 4">
+    <line x1="335" y1="250" x2="436" y2="338" marker-end="url(#r)"/>
+    <line x1="635" y1="300" x2="528" y2="338" marker-end="url(#r)"/>
+  </g>
+  <g fill="#6747a6" font-size="12" font-weight="500" text-anchor="middle">
+    <text x="332" y="306">heartbeat</text>
+    <text x="332" y="322">every second</text>
+    <text x="640" y="330">heartbeat</text>
+  </g>
+  <g font-size="12" fill="#59636e">
+    <line x1="250" y1="414" x2="278" y2="414" stroke="#0a6e8a" stroke-width="2.2"/><text x="286" y="418">media</text>
+    <line x1="350" y1="414" x2="378" y2="414" stroke="#a85a00" stroke-width="1.6" stroke-dasharray="6 4"/><text x="386" y="418">signalling, two HTTP requests</text>
+    <line x1="580" y1="414" x2="608" y2="414" stroke="#6747a6" stroke-width="1.6" stroke-dasharray="2 4"/><text x="616" y="418">soft state</text>
+  </g>
+</svg>
