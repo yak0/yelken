@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"net/netip"
 	"net/http"
 	"strings"
 	"testing"
@@ -809,7 +810,17 @@ func roundTripToLoopback6(addr string) bool {
 		return false
 	}
 	defer server.Close()
-	client, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.ParseIP(addr)})
+	// The address may name its interface ("fe80::1%eth0"), as link-local
+	// ones do, and has to be bound that way. Parsed without the interface
+	// it comes out empty, the socket binds to every address, and the probe
+	// then goes from [::1] to [::1] and proves nothing: that is how the
+	// first version of this check passed on a machine where the test could
+	// not.
+	ip, err := netip.ParseAddr(addr)
+	if err != nil {
+		return false
+	}
+	client, err := net.ListenUDP("udp6", &net.UDPAddr{IP: ip.AsSlice(), Zone: ip.Zone()})
 	if err != nil {
 		return false
 	}
@@ -862,9 +873,10 @@ func TestViewerOverIPv6(t *testing.T) {
 	// in this test listens on the loopback address, so a packet has to get
 	// from one of the client's addresses to [::1] and an answer has to get
 	// back. Some machines have an IPv6 address on an interface and no
-	// working IPv6 behind it; hosted CI runners are among them. Plain
-	// sockets settle it, with nothing of the node's involved, so that a
-	// failure after this point is the node's.
+	// working IPv6 behind it. Hosted CI runners are among them: they have
+	// only link-local addresses, which cannot reach the loopback address at
+	// all. Plain sockets settle it, with nothing of the node's involved, so
+	// that a failure after this point is the node's.
 	usable := false
 	for _, addr := range addrs {
 		usable = usable || roundTripToLoopback6(addr)
