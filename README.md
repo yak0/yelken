@@ -1,5 +1,12 @@
 # Yelken
 
+> **Under development.** Yelken is not finished and has not run in
+> production. What is described here has been tested on one machine and
+> against Chrome; none of it has been measured on a real network or under
+> real traffic. Flags, HTTP endpoints, the data channel messages and the
+> relay protocol between nodes may all change without notice. See
+> [Not built yet](#not-built-yet) for what is missing.
+
 WebRTC in, WebRTC out, for a few publishers and thousands of viewers.
 
 A handful of publishers send to an **origin** over WHIP. **Edges** pull the
