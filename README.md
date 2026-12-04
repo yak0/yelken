@@ -18,7 +18,7 @@ the cluster in between is one binary that looks after itself.
 
 ## What it is for
 
-Auctions, live sport with commentary, betting, town halls, classrooms,
+Auctions, live sport with commentary, town halls, classrooms,
 interactive shows: anything where a few people broadcast, many watch, and
 the many must see it now rather than half a minute from now. HLS and DASH
 reach the audience and bring the delay. A single WebRTC server keeps the
